@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkbus` (skeleton commit `b0e6b5c83e2b25486e84cbc32333d05f9b0a09bd`)
 - **Ecosystem Build Tier**: `Tier 1` (Linux-only)
-- **Scope**: `28` Work Packages | `12` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `29` Work Packages | `13` Frozen Interface Ports | `23` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKBUS-MASTER-BLUEPRINT.md`
