@@ -1,0 +1,108 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkbus (shaglama/npkbus).
+mod:npkbus_seed;
+
+pub fixed uint8:DBUS_LITTLE_ENDIAN     = 108u8;       // 'l' = 0x6C
+pub fixed uint8:DBUS_BIG_ENDIAN        = 66u8;        // 'B' = 0x42
+pub fixed uint8:DBUS_MSG_METHOD_CALL   = 1u8;
+pub fixed uint8:DBUS_MSG_METHOD_RETURN = 2u8;
+pub fixed uint8:DBUS_MSG_ERROR         = 3u8;
+pub fixed uint8:DBUS_MSG_SIGNAL        = 4u8;
+pub fixed uint32:DBUS_MAX_MSG_BYTES    = 134217728u32; // 128 MiB per D-Bus v0.43 spec
+
+// 1. Exact D-Bus Natural Alignment & Empty-Array Element-Padding Rule (`a(x)` / `a{sv}` pads to 8B even when byte_len == 0!).
+pub func:dbus_align_up = int64(int64:pos, int64:align_b) pure never fails {
+    int64:p = is (pos < 0i64) : 0i64 : (is (pos > 134217728i64) : 134217728i64 : pos);
+    int64:a = is ((align_b == 2i64) || (align_b == 4i64) || (align_b == 8i64)) : align_b : 1i64;
+    if (a == 1i64) { pass p; }
+    int64:rem = p % a;
+    if (rem == 0i64) { pass p; }
+    pass (p + (a - rem));
+};
+
+pub func:dbus_array_elements_offset = int64(int64:cursor_pos, int64:elem_align) pure never fails {
+    // Array 4-byte byte-length prefix itself is always 4-byte aligned; elements start aligned to `elem_align` even if len == 0!
+    int64:len_pos = raw dbus_align_up(cursor_pos, 4i64);
+    int64:after_len = len_pos + 4i64;
+    pass (raw dbus_align_up(after_len, elem_align));
+};
+
+// 2. Validates 16-Byte Fixed D-Bus Header & Computes Exact 8-Byte-Aligned Body Start Offset (`-1` on wire violation).
+pub func:validate_dbus_header_body_off = int64(uint8:endian, uint8:mtype, uint8:proto_ver, uint32:body_len, uint32:serial, uint32:fields_arr_len) pure never fails {
+    if ((endian != 108u8) && (endian != 66u8)) { pass (0i64 - 1i64); }
+    // Type 0 is INVALID. The spec requires unknown types (> 4) to be ignored, not treated as a protocol error:
+    // the frame must still be measured so the reader can skip it, and the dispatcher drops it.
+    if (mtype == 0u8) { pass (0i64 - 1i64); }
+    if (proto_ver != 1u8) { pass (0i64 - 1i64); }
+    if (serial == 0u32) { pass (0i64 - 1i64); }
+    if (fields_arr_len > 67108864u32) { pass (0i64 - 1i64); }
+    if (body_len > 134217728u32) { pass (0i64 - 1i64); }
+    int64:hdr_raw_end = 16i64 + (fields_arr_len => int64);
+    int64:body_off = raw dbus_align_up(hdr_raw_end, 8i64);
+    int64:total_msg = body_off + (body_len => int64);
+    if (total_msg > 134217728i64) { pass (0i64 - 1i64); }
+    pass body_off;
+};
+
+// 3. Defeats CVE-2026-143951 (libdbus forged reply), CVE-2026-143952 (SIGNAL with REPLY_SERIAL), CVE-2026-94422 (proxy bypass),
+// and SCM_RIGHTS MSG_CTRUNC / fd-count mismatch attacks!
+pub func:validate_dbus_reply_security = bool(uint8:mtype, uint32:reply_serial, uint32:pending_serial, uint64:sender_id, uint64:expected_sender_id, uint32:header_unix_fds, uint32:cmsg_fds_count, bool:msg_ctrunc) pure never fails {
+    if (msg_ctrunc) { pass false; }
+    // CRITICAL: NEVER accept a SIGNAL (4) or METHOD_CALL (1) carrying REPLY_SERIAL as a method reply!
+    if ((mtype != 2u8) && (mtype != 3u8)) { pass false; }
+    if ((pending_serial == 0u32) || (reply_serial != pending_serial)) { pass false; }
+    if (sender_id != expected_sender_id) { pass false; }
+    // Header UNIX_FDS count must not exceed actual descriptors received via SCM_RIGHTS.
+    if (header_unix_fds > cmsg_fds_count) { pass false; }
+    pass true;
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Empty `a(x)` (8-byte struct/int64 element) starting at cursor 4: len at 4..8, padded to 8 -> elements offset = 8;
+    // starting at cursor 8: len at 8..12, padded to 8 -> elements offset = 16!
+    if ((raw dbus_array_elements_offset(4i64, 8i64)) != 8i64) { pass 1i32; }
+    if ((raw dbus_array_elements_offset(8i64, 8i64)) != 16i64) { pass 2i32; }
+
+    // 2. Valid little-endian METHOD_CALL with 29 bytes of header fields -> 16 + 29 = 45 -> padded to 48-byte body start!
+    if ((raw validate_dbus_header_body_off(108u8, 1u8, 1u8, 32u32, 7u32, 29u32)) != 48i64) { pass 3i32; }
+    // Reject serial == 0 and total size > 128 MiB
+    if ((raw validate_dbus_header_body_off(108u8, 1u8, 1u8, 32u32, 0u32, 29u32)) != (0i64 - 1i64)) { pass 4i32; }
+    if ((raw validate_dbus_header_body_off(108u8, 1u8, 1u8, 134217700u32, 7u32, 64u32)) != (0i64 - 1i64)) { pass 5i32; }
+    // Type 0 rejects; unknown type 5 still yields its body offset so it can be skipped
+    if ((raw validate_dbus_header_body_off(108u8, 0u8, 1u8, 32u32, 7u32, 29u32)) != (0i64 - 1i64)) { pass 10i32; }
+    if ((raw validate_dbus_header_body_off(108u8, 5u8, 1u8, 32u32, 7u32, 29u32)) != 48i64) { pass 11i32; }
+
+    // 3. CVE-2026-143952 / CVE-2026-143951 checks: accept genuine METHOD_RETURN from expected sender; reject SIGNAL with matching serial & wrong sender!
+    if (!(raw validate_dbus_reply_security(2u8, 42u32, 42u32, 1001u64, 1001u64, 1u32, 1u32, false))) { pass 6i32; }
+    if (raw validate_dbus_reply_security(4u8, 42u32, 42u32, 1001u64, 1001u64, 0u32, 0u32, false)) { pass 7i32; }
+    if (raw validate_dbus_reply_security(2u8, 42u32, 42u32, 9999u64, 1001u64, 0u32, 0u32, false)) { pass 8i32; }
+    if (raw validate_dbus_reply_security(2u8, 42u32, 42u32, 1001u64, 1001u64, 2u32, 1u32, false)) { pass 9i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
