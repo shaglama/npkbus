@@ -3,7 +3,7 @@ Date: 2026-12-27
 Project: `npkbus` (Zero-C, Zero-Libc, `epoll`-Native D-Bus Wire Protocol, AT-SPI2, XDG Portals & `logind` Library in Nitpick)
 Target Repository: `https://github.com/shaglama/npkbus` (initial commit `b0e6b5c83e2b25486e84cbc32333d05f9b0a09bd`, `Apache-2.0`)
 Wave: Nitpick GUI Ecosystem Wave `F1` (Desktop OS Services, Accessibility & Rootless Hardware Handoff)
-Companion Repositories: `npkgui` (`80aed38`), `npkrender-fb` (`c6fadab`), `npkrender-gui` (`c3dab1e`), `npkimg` (`91ed846`)
+Companion Repositories: `npkgui` (`80aed38`), `npkrender-fb` (`c6fadab`), `npkrender-scene` (`c3dab1e`), `npkimg` (`91ed846`)
 Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no-wildx`, zero `libdbus`/`libsystemd` C FFI, Sans-I/O wire core + non-blocking `epoll` `AF_UNIX` `SCM_RIGHTS` transport, `CVE-2026-143951`/`143952`/`94422` forged-reply immunity, Z3/`npkprove` + NIKOS `SAFE`)
 
 # `npkbus` Master Architecture & Parallel Implementation Blueprint
