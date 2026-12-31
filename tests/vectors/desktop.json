@@ -1,0 +1,568 @@
+{
+"org.freedesktop.portal.Notification": {
+"AddNotification": [
+"m",
+"sa{sv}",
+""
+],
+"RemoveNotification": [
+"m",
+"s",
+""
+],
+"ActionInvoked": [
+"s",
+"",
+"ssav"
+],
+"SupportedOptions": [
+"p",
+"a{sv}",
+"read"
+],
+"version": [
+"p",
+"u",
+"read"
+]
+},
+"org.freedesktop.portal.Settings": {
+"ReadAll": [
+"m",
+"as",
+"a{sa{sv}}"
+],
+"Read": [
+"m",
+"ss",
+"v"
+],
+"ReadOne": [
+"m",
+"ss",
+"v"
+],
+"SettingChanged": [
+"s",
+"",
+"ssv"
+],
+"version": [
+"p",
+"u",
+"read"
+]
+},
+"org.freedesktop.portal.OpenURI": {
+"OpenURI": [
+"m",
+"ssa{sv}",
+"o"
+],
+"OpenFile": [
+"m",
+"sha{sv}",
+"o"
+],
+"OpenDirectory": [
+"m",
+"sha{sv}",
+"o"
+],
+"SchemeSupported": [
+"m",
+"sa{sv}",
+"b"
+],
+"version": [
+"p",
+"u",
+"read"
+]
+},
+"org.freedesktop.portal.Inhibit": {
+"Inhibit": [
+"m",
+"sua{sv}",
+"o"
+],
+"CreateMonitor": [
+"m",
+"sa{sv}",
+"o"
+],
+"QueryEndResponse": [
+"m",
+"o",
+""
+],
+"StateChanged": [
+"s",
+"",
+"oa{sv}"
+],
+"version": [
+"p",
+"u",
+"read"
+]
+},
+"org.freedesktop.portal.FileChooser": {
+"OpenFile": [
+"m",
+"ssa{sv}",
+"o"
+],
+"SaveFile": [
+"m",
+"ssa{sv}",
+"o"
+],
+"SaveFiles": [
+"m",
+"ssa{sv}",
+"o"
+],
+"version": [
+"p",
+"u",
+"read"
+]
+},
+"org.freedesktop.login1.Manager": {
+"GetSession": [
+"m",
+"s",
+"o"
+],
+"GetSessionByPID": [
+"m",
+"u",
+"o"
+],
+"Inhibit": [
+"m",
+"ssss",
+"h"
+],
+"SessionRemoved": [
+"s",
+"",
+"so"
+],
+"PrepareForSleep": [
+"s",
+"",
+"b"
+]
+},
+"org.freedesktop.login1.Session": {
+"Id": [
+"p",
+"s",
+"read"
+],
+"VTNr": [
+"p",
+"u",
+"read"
+],
+"Seat": [
+"p",
+"(so)",
+"read"
+],
+"Active": [
+"p",
+"b",
+"read"
+],
+"Type": [
+"p",
+"s",
+"read"
+],
+"Activate": [
+"m",
+"",
+""
+],
+"TakeControl": [
+"m",
+"b",
+""
+],
+"ReleaseControl": [
+"m",
+"",
+""
+],
+"TakeDevice": [
+"m",
+"uu",
+"hb"
+],
+"ReleaseDevice": [
+"m",
+"uu",
+""
+],
+"PauseDeviceComplete": [
+"m",
+"uu",
+""
+],
+"PauseDevice": [
+"s",
+"",
+"uus"
+],
+"ResumeDevice": [
+"s",
+"",
+"uuh"
+]
+},
+"org.freedesktop.IBus.Portal": {
+"CreateInputContext": [
+"m",
+"s",
+"o"
+]
+},
+"org.freedesktop.IBus.Service": {
+"Destroy": [
+"m",
+"",
+""
+]
+},
+"org.freedesktop.IBus.InputContext": {
+"ProcessKeyEvent": [
+"m",
+"uuu",
+"b"
+],
+"SetCursorLocation": [
+"m",
+"iiii",
+""
+],
+"SetCursorLocationRelative": [
+"m",
+"iiii",
+""
+],
+"ProcessHandWritingEvent": [
+"m",
+"ad",
+""
+],
+"CancelHandWriting": [
+"m",
+"u",
+""
+],
+"FocusIn": [
+"m",
+"",
+""
+],
+"FocusOut": [
+"m",
+"",
+""
+],
+"Reset": [
+"m",
+"",
+""
+],
+"SetCapabilities": [
+"m",
+"u",
+""
+],
+"PropertyActivate": [
+"m",
+"su",
+""
+],
+"SetEngine": [
+"m",
+"s",
+""
+],
+"GetEngine": [
+"m",
+"",
+"v"
+],
+"SetSurroundingText": [
+"m",
+"vuu",
+""
+],
+"CommitText": [
+"s",
+"",
+"v"
+],
+"ForwardKeyEvent": [
+"s",
+"",
+"uuu"
+],
+"UpdatePreeditText": [
+"s",
+"",
+"vub"
+],
+"UpdatePreeditTextWithMode": [
+"s",
+"",
+"vubu"
+],
+"ShowPreeditText": [
+"s",
+"",
+""
+],
+"HidePreeditText": [
+"s",
+"",
+""
+],
+"UpdateAuxiliaryText": [
+"s",
+"",
+"vb"
+],
+"ShowAuxiliaryText": [
+"s",
+"",
+""
+],
+"HideAuxiliaryText": [
+"s",
+"",
+""
+],
+"UpdateLookupTable": [
+"s",
+"",
+"vb"
+],
+"ShowLookupTable": [
+"s",
+"",
+""
+],
+"HideLookupTable": [
+"s",
+"",
+""
+],
+"PageUpLookupTable": [
+"s",
+"",
+""
+],
+"PageDownLookupTable": [
+"s",
+"",
+""
+],
+"CursorUpLookupTable": [
+"s",
+"",
+""
+],
+"CursorDownLookupTable": [
+"s",
+"",
+""
+],
+"RegisterProperties": [
+"s",
+"",
+"v"
+],
+"UpdateProperty": [
+"s",
+"",
+"v"
+],
+"PostProcessKeyEvent": [
+"p",
+"(a(yv))",
+"read"
+],
+"ContentType": [
+"p",
+"(uu)",
+"write"
+],
+"ClientCommitPreedit": [
+"p",
+"(b)",
+"write"
+],
+"EffectivePostProcessKeyEvent": [
+"p",
+"(b)",
+"write"
+]
+},
+"org.freedesktop.login1.Seat": {
+"SwitchTo": [
+"m",
+"u",
+""
+]
+},
+"org.fcitx.Fcitx.InputMethod1": {
+"CreateInputContext": [
+"m",
+"a(ss)",
+"oay"
+]
+},
+"org.fcitx.Fcitx.InputContext1": {
+"FocusIn": [
+"m",
+"",
+""
+],
+"FocusOut": [
+"m",
+"",
+""
+],
+"Reset": [
+"m",
+"",
+""
+],
+"SetCursorRect": [
+"m",
+"iiii",
+""
+],
+"SetCursorRectV2": [
+"m",
+"iiiid",
+""
+],
+"SetCapability": [
+"m",
+"t",
+""
+],
+"SetSupportedCapability": [
+"m",
+"t",
+""
+],
+"SetSurroundingText": [
+"m",
+"suu",
+""
+],
+"SetSurroundingTextPosition": [
+"m",
+"uu",
+""
+],
+"DestroyIC": [
+"m",
+"",
+""
+],
+"ProcessKeyEvent": [
+"m",
+"uuubu",
+"b"
+],
+"ProcessKeyEventBatch": [
+"m",
+"uuubu",
+"a(uv)b"
+],
+"PrevPage": [
+"m",
+"",
+""
+],
+"NextPage": [
+"m",
+"",
+""
+],
+"SelectCandidate": [
+"m",
+"i",
+""
+],
+"InvokeAction": [
+"m",
+"ui",
+""
+],
+"IsVirtualKeyboardVisible": [
+"m",
+"",
+"b"
+],
+"ShowVirtualKeyboard": [
+"m",
+"",
+""
+],
+"HideVirtualKeyboard": [
+"m",
+"",
+""
+],
+"CommitString": [
+"s",
+"",
+"s"
+],
+"CurrentIM": [
+"s",
+"",
+"sss"
+],
+"UpdateFormattedPreedit": [
+"s",
+"",
+"a(si)i"
+],
+"DeleteSurroundingText": [
+"s",
+"",
+"iu"
+],
+"UpdateClientSideUI": [
+"s",
+"",
+"a(si)ia(si)a(si)a(ss)iibb"
+],
+"ForwardKey": [
+"s",
+"",
+"uub"
+],
+"NotifyFocusOut": [
+"s",
+"",
+""
+],
+"VirtualKeyboardVisibilityChanged": [
+"s",
+"",
+"b"
+]
+}
+}

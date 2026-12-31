@@ -335,7 +335,7 @@ pub func:conn_flush = NIL(BusConnection->:c) never fails {
             if (c.state == ConnState.Open) { drop list_clear(@c.queue); c.queue_at = 0i64; }
             c.out_at = 0i64;
             c.out_end = 0i64;
-            if (c.out.len > 1048576i64) { c.out = buffer_new(65536i64); }
+            if (c.out.len > 4194304i64) { c.out = buffer_new(65536i64); }
             drop list_clear(@c.out_fds);
             c.out_fds_at = 0i64;
         }
@@ -344,13 +344,7 @@ pub func:conn_flush = NIL(BusConnection->:c) never fails {
 };
 
 func:move_down = NIL(uint8[]:b, int64:from, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { b[i] = b[from + i]; i = i + 1i64; } pass NIL; };
-func:copy_into = NIL(uint8[]:to, fixed uint8[]:from) never fails {
-    if (to.len < from.len) { pass NIL; }
-    uint8[]:t = to[0i64...from.len];
-    int64:i = 0i64;
-    while (i < from.len) decreases (from.len - i) { t[i] = from[i]; i = i + 1i64; }
-    pass NIL;
-};
+func:copy_into = NIL(uint8[]:to, fixed uint8[]:from) never fails { if (to.len >= from.len) { drop copy_blocks(to, 0i64, from, from.len); } pass NIL; };
 func:twice = int64(int64:have, int64:needed) pure never fails {
     int64:n = is (have < 4096i64) : 4096i64 : have;
     int64:k = 0i64;
@@ -444,8 +438,9 @@ func:queue_message = uint32(BusConnection->:c, MessageHead->:h, FrameEncoder->:b
     if ((b.fds.count > c.limits.max_fds) || (b.fds.count > MOST_FDS)) { fail EBusBadUse; }
     c.serial = is (c.serial == 4294967295u32) : 1u32 : c.serial + 1u32;
     h.serial = c.serial;
-    if (!(raw encode_message(@c.work, h, b))) { fail EBusBadUse; }
-    int64:n = c.work.bytes.count;
+    if (!(raw encode_head(@c.work, h, b))) { fail EBusBadUse; }
+    int64:head = c.work.used;
+    int64:n = head + b.used;
     if (n > c.limits.max_msg_bytes) { fail EBusBadUse; }
     if (raw queue_is_full(c, n)) { if (strict || (c.out_end - c.out_at > 2i64 * c.limits.max_send_queue_bytes)) { fail EBusSendQueueFull; } }
     // Descriptors of our own, for the caller may close theirs at once
@@ -470,7 +465,8 @@ func:queue_message = uint32(BusConnection->:c, MessageHead->:h, FrameEncoder->:b
         c.out_at = 0i64;
         c.out_end = waiting;
     }
-    drop copy_into(c.out[c.out_end...(c.out_end + n)], c.work.bytes[0i64...n]);
+    drop copy_into(c.out[c.out_end...(c.out_end + head)], raw frame_bytes(@c.work));
+    drop copy_into(c.out[(c.out_end + head)...(c.out_end + n)], raw frame_bytes(b));
     c.out_end = c.out_end + n;
     if ((c.queue_at > 1024i64) && (2i64 * c.queue_at > c.queue.count)) {
         int64:i = 0i64;
@@ -524,7 +520,7 @@ pub func:call_async = CallId(BusConnection->:c, MessageHead->:h, FrameEncoder->:
     if ((h.type != MSG_CALL) || (!(raw validate_bus_name(string_bytes(h.destination)))) || (!(raw frame_is_good(body)))) { fail EBusBadUse; }
     if ((h.flags & FLAG_NO_REPLY) != 0i64) { uint32:none = relay queue_message(c, h, body, true); pass CallId{ id: 0i64 }; }
     if (c.calls_open >= c.limits.max_pending_calls) { fail EBusTooManyPending; }
-    if (raw queue_is_full(c, body.bytes.count)) { fail EBusSendQueueFull; }
+    if (raw queue_is_full(c, body.used)) { fail EBusSendQueueFull; }
     int64:id = relay send_call(c, h, body, Asked.User, 0i64, is (deadline_ns == 0i64) : c.now + c.limits.call_ns : deadline_ns);
     pass CallId{ id: id };
 };

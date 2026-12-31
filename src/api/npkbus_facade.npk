@@ -1,0 +1,269 @@
+mod:npkbus_facade;
+
+// Everything that a desktop has for an application, behind one object: assistive technologies, settings, dialogs, notifications, media keys, input methods, and screens without a desktop. The application owns the
+// loop, the clock and the windows; the hub starts nothing and never waits.
+//     hub_open -> { hub_descriptor for epoll -> hub_dispatch_ready | hub_on_tick at hub_next_deadline_ns -> hub_poll_events until Nothing } -> hub_close
+use "../contracts/types_errors.npk".*;
+use "../desktop/atspi2_bridge.npk".*;
+use "../desktop/desktop_events.npk".*;
+use "../desktop/ime_bus_clients.npk".*;
+use "../desktop/logind_session.npk".*;
+use "../desktop/mpris_inhibit.npk".*;
+use "../desktop/notifications.npk".*;
+use "../desktop/xdg_portals.npk".*;
+use "../desktop/atspi2_types_cache.npk".{AtspiTreeUpdate};
+use "../transport/address_sasl.npk".{BusKind, find_bus_address};
+use "../transport/bus_connection.npk".*;
+use "../wire/marshaler.npk".{FrameEncoder, frame_encoder};
+
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+
+pub struct:DesktopAppDesc = {
+    string:name;                // for people
+    string:desktop_entry;       // of its .desktop file, without the ending; "" for none
+    string:toolkit; string:toolkit_version;
+    bool:with_system_bus;       // for screens without a desktop, and for keeping the computer awake where there is no desktop
+    bool:with_input_methods;    // for windows of X11
+};
+pub func:desktop_app = DesktopAppDesc(string:name, string:toolkit, string:toolkit_version) never fails {
+    pass DesktopAppDesc{ name: raw own(name), desktop_entry: "", toolkit: raw own(toolkit), toolkit_version: raw own(toolkit_version), with_system_bus: false, with_input_methods: false };
+};
+pub struct:DesktopBusHub = {
+    BusLimits:limits;
+    bool:with_input_methods;
+    BusConnection:session; bool:session_open;
+    BusConnection:system; bool:system_open;
+    Atspi2Bridge:a11y;
+    PortalClient:portal;
+    Notifier:notes;
+    Inhibitor:holds;
+    MprisPlayer:player; bool:has_player;
+    LogindSession:login;
+    ImeBusClient:ime;
+    DesktopQueue:queue;
+    FrameEncoder:work;
+    int64:now;
+};
+
+func:say_bus = NIL(DesktopBusHub->:h, DesktopNews:news, int64:which) never fails { DesktopBusEvent:e = raw desktop_event(news); e.a = which; drop put_event(@h.queue, move(e)); pass NIL; };
+func:open_session = NIL(DesktopBusHub->:h) { h.session = relay conn_open_any(raw find_bus_address(BusKind.Session), h.limits, h.now); pass NIL; };
+func:open_system = NIL(DesktopBusHub->:h) { h.system = relay conn_open_any(raw find_bus_address(BusKind.System), h.limits, h.now); pass NIL; };
+
+// Without a bus there is a hub nevertheless: NoBusAvailable says so, and whatever needs the bus fails. Nothing here waits for anybody; BusReady comes when the bus has let us in.
+pub func:hub_open = DesktopBusHub(DesktopAppDesc->:app, BusLimits:limits, int64:now_ns) never fails {
+    DesktopBusHub:h = DesktopBusHub{
+        limits: limits, with_input_methods: app.with_input_methods, session: raw conn_none(), session_open: false, system: raw conn_none(), system_open: false,
+        a11y: raw atspi_new(app.name, app.toolkit, app.toolkit_version, limits), portal: raw portal_client(), notes: raw notifier(app.name, app.desktop_entry), holds: raw inhibitor(app.name),
+        player: raw mpris_player("", 0i64, "", "", "", ""), has_player: false, login: raw logind_session(), ime: raw ime_client(app.name), queue: raw desktop_queue(), work: raw frame_encoder(), now: now_ns };
+    Result<NIL>:r = hub_reopen(@h, 0i64, now_ns);
+    if (r.is_error) { drop say_bus(@h, DesktopNews.NoBusAvailable, 0i64); }
+    if (app.with_system_bus) { Result<NIL>:s = hub_reopen(@h, 1i64, now_ns); if (s.is_error) { drop say_bus(@h, DesktopNews.NoBusAvailable, 1i64); } }
+    pass (move(h));
+};
+// Tries once more to reach a bus that isn't there: 0 that of the session, 1 that of the system. The hub does this by itself only for the bus of assistive technologies.
+pub func:hub_reopen = NIL(DesktopBusHub->:h, int64:which, int64:now_ns) {
+    if (now_ns > h.now) { h.now = now_ns; }
+    if (which == 0i64) {
+        if (h.session_open) { fail EBusBadUse; }
+        relay open_session(h);
+        h.session_open = true;
+        // Whoever was asked before the bus went isn't there any more
+        h.portal = raw portal_client();
+        pass NIL;
+    }
+    if ((which != 1i64) || h.system_open) { fail EBusBadUse; }
+    relay open_system(h);
+    h.system_open = true;
+    h.login = raw logind_session();
+    pass NIL;
+};
+
+// --- For the application's loop
+
+#[derive(Copy)]
+pub struct:HubDescriptor = { int32:file; int32:events; };           // `events` as epoll has them: 1 to read, 4 to write
+// What to wait for: `which` 0 is the session bus, 1 the system bus and 2 that of assistive technologies, with file -1 while there is none. The files change with BusReady, NoBusAvailable, BusDisconnected,
+// A11yActivated and A11yDeactivated, and what they wait for with everything that is sent: it is cheap to ask each time.
+pub fixed int64:HUB_DESCRIPTORS = 3i64;
+pub func:hub_descriptor = HubDescriptor(DesktopBusHub->:h, int64:which) never fails {
+    pick (which) {
+        (0i64) { pass HubDescriptor{ file: raw conn_descriptor(@h.session), events: raw conn_wanted_events(@h.session) }; },
+        (1i64) { pass HubDescriptor{ file: raw conn_descriptor(@h.system), events: raw conn_wanted_events(@h.system) }; },
+        (2i64) { pass HubDescriptor{ file: raw atspi_descriptor(@h.a11y), events: raw atspi_wanted_events(@h.a11y) }; },
+        (*) { pass HubDescriptor{ file: -1i32, events: 0i32 }; }
+    }
+};
+
+func:start_services = NIL(DesktopBusHub->:h) never fails {
+    Result<NIL>:a = atspi_start(@h.a11y, @h.session, h.now);
+    if (a.is_error) { }
+    Result<NIL>:p = portal_start(@h.portal, @h.session);
+    if (p.is_error) { }
+    if (h.with_input_methods) { Result<NIL>:i = ime_create_context(@h.ime, @h.session); if (i.is_error) { } }
+    if (h.has_player) { Result<NIL>:m = mpris_start(@h.player, @h.session); if (m.is_error) { } }
+    pass NIL;
+};
+func:route_session = NIL(DesktopBusHub->:h) never fails {
+    bool:more = true;
+    while (more) unbounded {
+        BusEvent:e = raw conn_next_event(@h.session);
+        more = (e.kind != BusEventKind.Nothing);
+        if (e.kind == BusEventKind.Connected) { drop say_bus(h, DesktopNews.BusReady, 0i64); drop start_services(h); continue; }
+        if (e.kind == BusEventKind.Disconnected) {
+            // Whoever never got in has no bus
+            bool:was_there = (string_byte_length(raw conn_name(@h.session)) > 0i64);
+            drop say_bus(h, is (was_there) : DesktopNews.BusDisconnected : DesktopNews.NoBusAvailable, 0i64);
+            h.session_open = false;
+        }
+        if (!more) { continue; }
+        if ((e.kind == BusEventKind.NameOwner) && (e.id == h.portal.core.watch.id)) { drop portal_changed(@h.holds, @h.queue); }
+        bool:taken = raw atspi_on_session_event(@h.a11y, @h.session, e, h.now);
+        if (!taken) { taken = raw portal_on_event(@h.portal, @h.session, @h.queue, e); }
+        if (!taken) { taken = raw notifier_on_event(@h.notes, @h.session, @h.queue, e); }
+        if (!taken) { taken = raw inhibitor_on_event(@h.holds, @h.portal.core, @h.session, @h.system, false, @h.queue, e); }
+        if (!taken) { taken = raw mpris_on_event(@h.player, @h.session, @h.queue, e, h.now); }
+        if (!taken) { taken = raw ime_on_event(@h.ime, @h.session, @h.queue, e); }
+        if ((!taken) && (e.kind == BusEventKind.MethodCall)) { drop refuse_call(h, e); }
+    }
+    pass NIL;
+};
+func:refuse_call = NIL(DesktopBusHub->:h, BusEvent:e) never fails { Result<NIL>:r = reply_error(@h.session, e.call, "org.freedesktop.DBus.Error.UnknownObject", "nobody serves this"); if (r.is_error) { } pass NIL; };
+func:route_system = NIL(DesktopBusHub->:h) never fails {
+    bool:more = true;
+    while (more) unbounded {
+        BusEvent:e = raw conn_next_event(@h.system);
+        more = (e.kind != BusEventKind.Nothing);
+        if (e.kind == BusEventKind.Connected) { drop say_bus(h, DesktopNews.BusReady, 1i64); continue; }
+        if (e.kind == BusEventKind.Disconnected) {
+            bool:was_there = (string_byte_length(raw conn_name(@h.system)) > 0i64);
+            drop say_bus(h, is (was_there) : DesktopNews.BusDisconnected : DesktopNews.NoBusAvailable, 1i64);
+            h.system_open = false;
+        }
+        if (!more) { continue; }
+        bool:taken = raw logind_on_event(@h.login, @h.system, @h.queue, e);
+        if (!taken) { taken = raw inhibitor_on_event(@h.holds, @h.portal.core, @h.session, @h.system, true, @h.queue, e); }
+    }
+    pass NIL;
+};
+// What comes of the services goes out at once, and not only when the loop comes round again.
+func:send_all = NIL(DesktopBusHub->:h) never fails {
+    drop conn_flush(@h.session);
+    drop conn_flush(@h.system);
+    // Whoever writes to somebody who is gone hears of it here
+    if (h.session_open && ((raw conn_state(@h.session)) == ConnState.Closed)) { drop route_session(h); }
+    if (h.system_open && ((raw conn_state(@h.system)) == ConnState.Closed)) { drop route_system(h); }
+    pass NIL;
+};
+// The descriptor `file` is ready. One round takes 64 messages at most, so that nobody can hold up a frame.
+pub func:hub_dispatch_ready = NIL(DesktopBusHub->:h, int32:file, bool:readable, bool:writable, int64:now_ns) never fails {
+    if (now_ns > h.now) { h.now = now_ns; }
+    if (file < 0i32) { pass NIL; }
+    if (file == (raw conn_descriptor(@h.session))) { drop conn_on_ready(@h.session, readable, writable, now_ns); drop route_session(h); }
+    else if (file == (raw conn_descriptor(@h.system))) { drop conn_on_ready(@h.system, readable, writable, now_ns); drop route_system(h); }
+    else if (file == (raw atspi_descriptor(@h.a11y))) { drop atspi_on_ready(@h.a11y, @h.work, readable, writable, now_ns); }
+    drop send_all(h);
+    pass NIL;
+};
+pub func:hub_next_deadline_ns = int64(DesktopBusHub->:h) never fails {
+    int64[4]:t = [raw conn_next_deadline(@h.session), raw conn_next_deadline(@h.system), raw atspi_next_deadline(@h.a11y), raw ime_next_deadline(@h.ime)];
+    int64:first = NEVER_NS;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { if (t[i] < first) { first = t[i]; } i = i + 1i64; }
+    pass first;
+};
+pub func:hub_on_tick = NIL(DesktopBusHub->:h, int64:now_ns) never fails {
+    if (now_ns > h.now) { h.now = now_ns; }
+    drop conn_on_tick(@h.session, now_ns);
+    drop route_session(h);
+    drop conn_on_tick(@h.system, now_ns);
+    drop route_system(h);
+    drop atspi_on_tick(@h.a11y, @h.work, @h.session, now_ns);
+    drop ime_on_tick(@h.ime, @h.session, @h.queue, now_ns);
+    drop send_all(h);
+    pass NIL;
+};
+// What has happened, one event after the other, until it is Nothing.
+pub func:hub_poll_events = DesktopBusEvent(DesktopBusHub->:h) never fails {
+    bool:more = true;
+    while (more) unbounded {
+        AtspiEvent:a = raw atspi_next_event(@h.a11y);
+        more = (a.news != AtspiNews.Nothing);
+        if (more) {
+            DesktopBusEvent:e = raw desktop_event(is (a.news == AtspiNews.Activated) : DesktopNews.A11yActivated : (is (a.news == AtspiNews.Deactivated) : DesktopNews.A11yDeactivated : DesktopNews.A11yActionInvoked));
+            e.request = a.request;
+            e.id = a.node;
+            e.a = a.a;
+            e.b = a.b;
+            e.text = raw anew(a.text);
+            drop put_event(@h.queue, move(e));
+        }
+    }
+    pass (raw take_event(@h.queue));
+};
+// The end: whatever was taken is given back, and the connections close.
+pub func:hub_close = NIL(DesktopBusHub->:h) never fails {
+    drop atspi_stop(@h.a11y, @h.session);
+    drop mpris_stop(@h.player, @h.session);
+    drop logind_close(@h.login, @h.system);
+    drop end_inhibitor(@h.holds);
+    drop send_all(h);
+    drop conn_close(@h.session);
+    drop conn_close(@h.system);
+    h.session_open = false;
+    h.system_open = false;
+    pass NIL;
+};
+
+// --- Assistive technologies
+
+// The tree of what is on the screen, wanted from A11yActivated on: first all of it, then what changes. At other times it is ignored.
+pub func:hub_publish_tree = NIL(DesktopBusHub->:h, move AtspiTreeUpdate:u, int64:now_ns) never fails { drop atspi_publish_tree_update(@h.a11y, move(u), now_ns); pass NIL; };
+pub func:hub_wants_tree = bool(DesktopBusHub->:h) never fails { AtspiPhase:p = raw atspi_phase(@h.a11y); pass ((p == AtspiPhase.Connecting) || (p == AtspiPhase.Active)); };
+// 1: always, 0: never, -1: as the desktop says.
+pub func:hub_force_a11y = NIL(DesktopBusHub->:h, int64:how) never fails { drop atspi_force(@h.a11y, @h.session, how); drop send_all(h); pass NIL; };
+
+// --- The desktop's portal
+
+pub func:hub_appearance = Appearance(DesktopBusHub->:h) never fails { pass (raw portal_appearance(@h.portal)); };
+pub func:hub_read_setting = int64(DesktopBusHub->:h, string:namespace, string:key) { int64:id = relay portal_read_setting(@h.portal, @h.session, namespace, key); pass id; };
+pub func:hub_file_dialog = int64(DesktopBusHub->:h, FileDialogDesc->:d) { int64:id = relay portal_file_dialog(@h.portal, @h.session, d); pass id; };
+pub func:hub_close_dialog = NIL(DesktopBusHub->:h, int64:id) never fails { drop portal_close(@h.portal, @h.session, id); pass NIL; };
+pub func:hub_open_uri = int64(DesktopBusHub->:h, string:parent, string:uri, string:activation, bool:ask_which) { int64:id = relay portal_open_uri(@h.portal, @h.session, parent, uri, activation, ask_which); pass id; };
+pub func:hub_open_file = int64(DesktopBusHub->:h, string:parent, int32:file, string:activation, bool:in_folder, bool:writable) { int64:id = relay portal_open_file(@h.portal, @h.session, parent, file, activation, in_folder, writable); pass id; };
+pub func:hub_notify = NIL(DesktopBusHub->:h, move Notification:n) { relay notify(@h.notes, @h.session, move(n)); pass NIL; };
+pub func:hub_withdraw = NIL(DesktopBusHub->:h, string:id) never fails { drop withdraw(@h.notes, @h.session, id); pass NIL; };
+// `what`: KEEP_AWAKE, KEEP_SCREEN and so on.
+pub func:hub_inhibit = int64(DesktopBusHub->:h, uint32:what, string:parent, string:reason) never fails { pass (raw portal_inhibit(@h.holds, @h.portal.core, @h.session, @h.system, @h.queue, what, parent, reason)); };
+pub func:hub_let_go = NIL(DesktopBusHub->:h, int64:hold) never fails { drop let_go_of(@h.holds, @h.session, hold); pass NIL; };
+
+// --- Media keys
+
+pub func:hub_start_player = NIL(DesktopBusHub->:h, move MprisPlayer:p) {
+    if (h.has_player) { fail EBusBadUse; }
+    h.player = move(p);
+    h.has_player = true;
+    if ((raw conn_state(@h.session)) == ConnState.Open) { relay mpris_start(@h.player, @h.session); }
+    pass NIL;
+};
+pub func:hub_update_player = NIL(DesktopBusHub->:h, move PlayerState:s, int64:position_us, bool:jumped, int64:now_ns) { relay mpris_update(@h.player, @h.session, move(s), position_us, jumped, now_ns); pass NIL; };
+pub func:hub_stop_player = NIL(DesktopBusHub->:h) never fails { drop mpris_stop(@h.player, @h.session); h.has_player = false; pass NIL; };
+
+// --- Screens and keyboards without a desktop, over the system bus
+
+pub func:hub_logind_open = NIL(DesktopBusHub->:h) { relay logind_open(@h.login, @h.system); pass NIL; };
+pub func:hub_logind_take_control = NIL(DesktopBusHub->:h, bool:force) { relay logind_take_control(@h.login, @h.system, force); pass NIL; };
+pub func:hub_logind_take_device = NIL(DesktopBusHub->:h, uint32:major, uint32:minor) { relay logind_take_device(@h.login, @h.system, major, minor); pass NIL; };
+pub func:hub_logind_ack_pause = NIL(DesktopBusHub->:h, uint32:major, uint32:minor) { relay logind_ack_pause(@h.login, @h.system, major, minor); pass NIL; };
+pub func:hub_logind_release_device = NIL(DesktopBusHub->:h, uint32:major, uint32:minor) { relay logind_release_device(@h.login, @h.system, major, minor); pass NIL; };
+pub func:hub_logind_switch_to = NIL(DesktopBusHub->:h, uint32:terminal) { relay logind_switch_to(@h.login, @h.system, terminal); pass NIL; };
+pub func:hub_logind_close = NIL(DesktopBusHub->:h) never fails { drop logind_close(@h.login, @h.system); pass NIL; };
+
+// --- Input methods
+
+pub func:hub_ime_key = int64(DesktopBusHub->:h, uint32:keysym, uint32:keycode, uint32:modifiers, bool:released, uint32:time_ms, int64:now_ns) never fails {
+    pass (raw ime_process_key(@h.ime, @h.session, @h.queue, keysym, keycode, modifiers, released, time_ms, now_ns));
+};
+pub func:hub_ime_focus = NIL(DesktopBusHub->:h, bool:focused) { if (focused) { relay ime_focus_in(@h.ime, @h.session); } else { relay ime_focus_out(@h.ime, @h.session); } pass NIL; };
+pub func:hub_ime_reset = NIL(DesktopBusHub->:h) { relay ime_reset(@h.ime, @h.session); pass NIL; };
+pub func:hub_ime_cursor = NIL(DesktopBusHub->:h, int32:x, int32:y, int32:width, int32:height) { relay ime_set_cursor_rect(@h.ime, @h.session, x, y, width, height); pass NIL; };
+pub func:hub_ime_surrounding = NIL(DesktopBusHub->:h, string:text, uint32:caret, uint32:anchor) { relay ime_set_surrounding_text(@h.ime, @h.session, text, caret, anchor); pass NIL; };

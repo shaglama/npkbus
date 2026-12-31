@@ -1,0 +1,185 @@
+mod:portal_request_core;
+
+// Things that the desktop's portal does for an application, one dialog after the other: the application asks, gets a handle, and the answer comes later as a signal of that handle. A fast portal sends it before
+// anybody can know the handle. So the library says what the handle will be, and listens for it before it asks.
+use "../contracts/types_errors.npk".*;
+use "../transport/bus_connection.npk".*;
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+
+pub func:PORTAL = string() never fails { pass "org.freedesktop.portal.Desktop"; };
+pub func:PORTAL_PATH = string() never fails { pass "/org/freedesktop/portal/desktop"; };
+
+struct:Request = {
+    bool:used; int64:turn;
+    int64:kind;                         // what it is, for whoever has asked
+    CallId:call;                        // 0 when the handle has come
+    MatchId:early; MatchId:late;        // for the handle that was to come, and for that which came
+    string:path;
+    bool:lost;
+};
+pub struct:PortalCore = {
+    NameWatchId:watch; bool:known; bool:there;          // whether the bus has said who has the name, and whether somebody has
+    int64:counter;
+    List<Request>:requests;
+    bool:some_lost;
+};
+pub func:portal_core = PortalCore() never fails { pass PortalCore{ watch: NameWatchId{ id: 0i64 }, known: false, there: false, counter: 0i64, requests: raw list_init::<Request>(4i64), some_lost: false }; };
+
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+pub func:start_core = NIL(PortalCore->:p, BusConnection->:session) { p.watch = relay watch_name(session, raw PORTAL()); pass NIL; };
+
+// A name for the next request, that only this program uses: npkbus1, npkbus2, ...
+pub func:next_token = string(PortalCore->:p) never fails { p.counter = p.counter + 1i64; pass `npkbus&{p.counter}`; };
+// The handle that goes with it: :1.42 becomes 1_42.
+pub func:handle_for = string(string:unique_name, string:token) never fails {
+    List<uint8>:t = raw list_init::<uint8>(80i64);
+    fixed uint8[]:n = string_bytes(unique_name);
+    int64:i = 0i64;
+    while (i < n.len) decreases (n.len - i) { if (n[i] != 58u8) { drop list_push(@t, is (n[i] == 46u8) : 95u8 : n[i]); } i = i + 1i64; }
+    string:middle = raw own_bytes(t[0i64...t.count]);
+    pass string_concat("/org/freedesktop/portal/desktop/request/", string_concat(middle, string_concat("/", token)));
+};
+
+func:number = int64(int64:turn, int64:place) pure never fails { pass ((turn * 65536i64) + place + 1i64); };
+func:place_of = int64(PortalCore->:p, int64:id) never fails {
+    if (id <= 0i64) { pass -1i64; }
+    int64:i = (id - 1i64) % 65536i64;
+    if (i >= p.requests.count) { pass -1i64; }
+    pass (is (p.requests[i].used && (p.requests[i].turn == (id - 1i64) / 65536i64)) : i : -1i64);
+};
+func:listen_to = MatchId(BusConnection->:session, string:path) {
+    MatchRule:r = raw match_rule(raw PORTAL(), path, "org.freedesktop.portal.Request", "Response");
+    MatchId:m = relay add_match_rule(session, @r);
+    pass m;
+};
+// Calls a method that answers with a handle. `body` has everything, with `token` as its option handle_token. The number of the request.
+pub func:ask_portal = int64(PortalCore->:p, BusConnection->:session, string:interface, string:member, FrameEncoder->:body, string:token, int64:kind) {
+    if ((raw conn_state(session)) == ConnState.Closed) { fail EBusDisconnected; }
+    string:name = raw conn_name(session);
+    if (string_byte_length(name) == 0i64) { fail EBusDisconnected; }
+    string:path = raw handle_for(name, token);
+    MatchId:early = relay listen_to(session, path);
+    MessageHead:h = raw call_head(raw PORTAL(), raw PORTAL_PATH(), interface, member);
+    Result<CallId>:r = call_async(session, @h, body, 0i64);
+    if (r.is_error) { drop remove_match_rule(session, early); fail r.err; }
+    CallId:call = r ?| CallId{ id: 0i64 };
+    int64:i = 0i64;
+    while (i < p.requests.count) decreases (p.requests.count - i) { if (!p.requests[i].used) { break; } i = i + 1i64; }
+    if (i >= p.requests.count) { i = p.requests.count; drop list_push(@p.requests, Request{ used: false, turn: 0i64, kind: 0i64, call: CallId{ id: 0i64 }, early: MatchId{ id: 0i64 }, late: MatchId{ id: 0i64 }, path: "", lost: false }); }
+    p.requests[i].used = true;
+    p.requests[i].kind = kind;
+    p.requests[i].call = call;
+    p.requests[i].early = early;
+    p.requests[i].late = MatchId{ id: 0i64 };
+    p.requests[i].path = move(path);
+    p.requests[i].lost = false;
+    pass (raw number(p.requests[i].turn, i));
+};
+func:end_request = NIL(PortalCore->:p, BusConnection->:session, int64:i) never fails {
+    drop remove_match_rule(session, p.requests[i].early);
+    drop remove_match_rule(session, p.requests[i].late);
+    drop forget_call(session, p.requests[i].call);
+    p.requests[i].used = false;
+    p.requests[i].turn = p.requests[i].turn + 1i64;
+    p.requests[i].path = "";
+    pass NIL;
+};
+// Takes a request back: its dialog closes, and nothing comes of it any more.
+pub func:close_request = NIL(PortalCore->:p, BusConnection->:session, int64:id) never fails {
+    int64:i = raw place_of(p, id);
+    if (i < 0i64) { pass NIL; }
+    MessageHead:h = raw call_head(raw PORTAL(), p.requests[i].path, "org.freedesktop.portal.Request", "Close");
+    h.flags = FLAG_NO_REPLY | FLAG_NO_AUTO_START;
+    FrameEncoder:nothing = raw frame_encoder();
+    Result<CallId>:r = call_async(session, @h, @nothing, 0i64);
+    if (r.is_error) { }
+    drop end_request(p, session, i);
+    pass NIL;
+};
+
+// What an event of the session bus means for the requests.
+pub struct:RequestStep = {
+    bool:mine;                          // it was about one of them
+    int64:id; int64:kind;               // of the one that is over now, or 0
+    DesktopOutcome:outcome;
+    ValueReader:results;                // at a dictionary a{sv} of the event's message, when that is Done
+};
+func:no_step = RequestStep(bool:mine) never fails { pass RequestStep{ mine: mine, id: 0i64, kind: 0i64, outcome: DesktopOutcome.None, results: ValueReader{ at: 0i64, stop: 0i64, big: false } }; };
+
+// What an error means: that nobody can do it, or that somebody doesn't want to.
+pub func:outcome_of_error = DesktopOutcome(fixed uint8[]:name) never fails {
+    bool:nobody = ((raw is_text(name, "org.freedesktop.DBus.Error.ServiceUnknown")) || (raw is_text(name, "org.freedesktop.DBus.Error.NameHasNoOwner")) || (raw is_text(name, "org.freedesktop.DBus.Error.UnknownInterface"))
+                   || (raw is_text(name, "org.freedesktop.DBus.Error.UnknownMethod")) || (raw is_text(name, "org.freedesktop.DBus.Error.UnknownObject")) || (raw begins_with(name, string_bytes("org.freedesktop.DBus.Error.Spawn"))));
+    if (nobody) { pass DesktopOutcome.Unavailable; }
+    pass (is (raw is_text(name, "org.freedesktop.DBus.Error.NoReply")) : DesktopOutcome.PeerGone : DesktopOutcome.Refused);
+};
+pub func:step_requests = RequestStep(PortalCore->:p, BusConnection->:session, BusEvent:e) never fails {
+    if ((e.kind == BusEventKind.NameOwner) && (e.id == p.watch.id)) {
+        // Whoever had the dialogs open is gone, and with them the dialogs. The first time nobody can have any
+        if (p.known) { int64:i = 0i64; while (i < p.requests.count) decreases (p.requests.count - i) { if (p.requests[i].used && (p.requests[i].call.id == 0i64)) { p.requests[i].lost = true; p.some_lost = true; } i = i + 1i64; } }
+        p.known = true;
+        p.there = e.good;
+        pass (raw no_step(true));
+    }
+    bool:answers = ((e.kind == BusEventKind.Reply) || (e.kind == BusEventKind.CallTimedOut) || (e.kind == BusEventKind.CallLost));
+    if ((!answers) && (e.kind != BusEventKind.Signal)) { pass (raw no_step(false)); }
+    int64:i = 0i64;
+    while (i < p.requests.count) decreases (p.requests.count - i) {
+        if (p.requests[i].used) { if ((answers && (p.requests[i].call.id == e.id)) || ((!answers) && ((p.requests[i].early.id == e.id) || (p.requests[i].late.id == e.id)))) { break; } }
+        i = i + 1i64;
+    }
+    if (i >= p.requests.count) { pass (raw no_step(false)); }
+    fixed uint8[]:m = raw conn_bytes(session);
+    RequestStep:s = raw no_step(true);
+    s.id = raw number(p.requests[i].turn, i);
+    s.kind = p.requests[i].kind;
+    if (!answers) {
+        if (!(raw is_text(raw span_of(m, e.m.signature), "ua{sv}"))) { s.id = 0i64; pass s; }
+        ValueReader:r = e.value;
+        uint32:how = raw get_uint32(m, @r);
+        s.outcome = is (how == 0u32) : DesktopOutcome.Done : (is (how == 1u32) : DesktopOutcome.Cancelled : DesktopOutcome.Ended);
+        s.results = r;
+        drop end_request(p, session, i);
+        pass s;
+    }
+    if (e.kind != BusEventKind.Reply) { s.outcome = is (e.kind == BusEventKind.CallLost) : DesktopOutcome.PeerGone : DesktopOutcome.Ended; drop end_request(p, session, i); pass s; }
+    if (!e.good) { s.outcome = raw outcome_of_error(raw span_of(m, e.m.error_name)); drop end_request(p, session, i); pass s; }
+    // The handle. An old portal makes up its own
+    p.requests[i].call = CallId{ id: 0i64 };
+    s.id = 0i64;
+    if (raw is_text(raw span_of(m, e.m.signature), "o")) {
+        ValueReader:r = e.value;
+        string:path = raw own_bytes(raw span_of(m, raw get_text(m, @r)));
+        if (!(raw same_bytes(string_bytes(path), string_bytes(p.requests[i].path)))) { p.requests[i].late = listen_to(session, path) ?| MatchId{ id: 0i64 }; p.requests[i].path = move(path); }
+    }
+    pass s;
+};
+// The bus is gone, and the portal with it.
+pub func:lose_all = NIL(PortalCore->:p) never fails {
+    p.there = false;
+    int64:i = 0i64;
+    while (i < p.requests.count) decreases (p.requests.count - i) { if (p.requests[i].used) { p.requests[i].lost = true; p.some_lost = true; } i = i + 1i64; }
+    pass NIL;
+};
+// Those whose portal has left: one after the other, until its id is 0.
+pub func:next_lost = RequestStep(PortalCore->:p, BusConnection->:session) never fails {
+    RequestStep:s = raw no_step(false);
+    if (!p.some_lost) { pass s; }
+    int64:i = 0i64;
+    while (i < p.requests.count) decreases (p.requests.count - i) {
+        if (p.requests[i].used && p.requests[i].lost) {
+            s.id = raw number(p.requests[i].turn, i);
+            s.kind = p.requests[i].kind;
+            s.outcome = DesktopOutcome.PeerGone;
+            drop end_request(p, session, i);
+            pass s;
+        }
+        i = i + 1i64;
+    }
+    p.some_lost = false;
+    pass s;
+};
+pub func:open_requests = int64(PortalCore->:p) never fails { int64:n = 0i64; int64:i = 0i64; while (i < p.requests.count) decreases (p.requests.count - i) { if (p.requests[i].used) { n = n + 1i64; } i = i + 1i64; } pass n; };

@@ -53,6 +53,7 @@ struct:Node = {
     bool:changing;                              // its children are other ones after this update, and that is said when all are known
     int64:stamp_old; int64:place_old; int64:stamp_new; int64:place_new;         // for comparing two lists of children
 };
+struct:FaceList = { int64:can; List<uint8>:bytes; };
 struct:Listener = { string:who; string:what; };
 
 // Everything that is said about something, as the last part of its name.
@@ -92,7 +93,7 @@ pub struct:Atspi2Bridge = {
     bool:late;
     // What has happened
     List<Kept>:events; List<string>:texts; int64:events_at;
-    FrameEncoder:out;
+    List<FaceList>:face_lists;
 };
 
 func:own = string(string:t) never fails { pass string_concat(t, ""); };
@@ -110,7 +111,7 @@ pub func:atspi_new = Atspi2Bridge(string:name, string:toolkit, string:toolkit_ve
         watch: NameWatchId{ id: 0i64 }, status_match: MatchId{ id: 0i64 }, status_call: CallId{ id: 0i64 }, address_call: CallId{ id: 0i64 }, enabled: false, reader: false, forced: -1i64, reachable: false, not_before: 0i64,
         bus: raw conn_none(), me: "", embedded: false, embed_call: CallId{ id: 0i64 }, events_call: CallId{ id: 0i64 }, home: "", home_path: "", listeners: raw list_init::<Listener>(0i64), heard: [], all_heard: true, id: 0i32,
         nodes: raw list_init::<Node>(0i64), free: raw list_init::<int64>(0i64), keys: raw list_init::<int64>(0i64), slots: raw list_init::<int64>(0i64), filled: 0i64, windows: raw list_init::<int64>(0i64), focus: 0i64,
-        active_window: 0i64, filled_once: false, stamp: 0i64, late: false, events: raw list_init::<Kept>(0i64), texts: raw list_init::<string>(0i64), events_at: 0i64, out: raw frame_encoder() };
+        active_window: 0i64, filled_once: false, stamp: 0i64, late: false, events: raw list_init::<Kept>(0i64), texts: raw list_init::<string>(0i64), events_at: 0i64, face_lists: raw list_init::<FaceList>(0i64) };
 };
 pub func:atspi_phase = AtspiPhase(Atspi2Bridge->:b) never fails { pass b.phase; };
 
@@ -209,16 +210,29 @@ func:path_text = PathText(int64:id) never fails {
 };
 func:put_ref = NIL(FrameEncoder->:e, string:me, int64:id) never fails {             // 0 is the application, and less is nothing
     drop open_struct(e);
-    drop put_text(e, me);
-    if (id > 0i64) { PathText:p = raw path_text(id); drop put_path(e, p.b[0i64...p.len]); } else { drop put_path(e, is (id == 0i64) : string_bytes(ROOT_PATH) : string_bytes(NULL_PATH)); }
+    drop put_trusted(e, 115u8, string_bytes(me));
+    if (id > 0i64) { PathText:p = raw path_text(id); drop put_trusted(e, 111u8, p.b[0i64...p.len]); } else { drop put_trusted(e, 111u8, is (id == 0i64) : string_bytes(ROOT_PATH) : string_bytes(NULL_PATH)); }
     drop close_struct(e);
     pass NIL;
 };
-func:put_faces = NIL(FrameEncoder->:e, int64:can) never fails {
-    drop open_array(e, string_bytes("s"));
-    int64:k = 0i64;
-    while (k < FACES) decreases (FACES - k) { if (((can >> k) & 1i64) != 0i64) { drop put_text(e, raw face_name(k)); } k = k + 1i64; }
-    drop close_array(e);
+// The names of the interfaces of something. There are only a few such lists, and each is written once.
+func:put_faces = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:can) never fails {
+    int64:i = 0i64;
+    while (i < b.face_lists.count) decreases (b.face_lists.count - i) { if (b.face_lists[i].can == can) { break; } i = i + 1i64; }
+    if (i >= b.face_lists.count) {
+        FrameEncoder:e = raw frame_encoder();
+        drop open_array(@e, string_bytes("s"));
+        int64:k = 0i64;
+        while (k < FACES) decreases (FACES - k) { if (((can >> k) & 1i64) != 0i64) { drop put_text(@e, raw face_name(k)); } k = k + 1i64; }
+        drop close_array(@e);
+        fixed uint8[]:t = raw frame_bytes(@e);
+        List<uint8>:bytes = raw list_init::<uint8>(t.len);
+        k = 0i64;
+        while (k < t.len) decreases (t.len - k) { drop list_push(@bytes, t[k]); k = k + 1i64; }
+        i = b.face_lists.count;
+        drop list_push(@b.face_lists, FaceList{ can: can, bytes: move(bytes) });
+    }
+    drop put_ready(o, string_bytes("as"), b.face_lists[i].bytes[0i64...b.face_lists[i].bytes.count]);
     pass NIL;
 };
 fixed int64:ROOT_CAN = 3i64;                // Accessible and Application
@@ -231,39 +245,39 @@ func:put_states = NIL(FrameEncoder->:e, uint64:s) never fails {
     pass NIL;
 };
 // What the cache of an assistive technology has of the node in `slot`, the child number `index` of `parent`.
-func:put_item = NIL(Atspi2Bridge->:b, int64:slot, int64:parent, int64:index) never fails {
-    drop open_struct(@b.out);
-    drop put_ref(@b.out, b.me, is (slot < 0i64) : 0i64 : b.nodes[slot].d.id);
-    drop put_ref(@b.out, b.me, 0i64);
+func:put_item = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:slot, int64:parent, int64:index) never fails {
+    drop open_struct(o);
+    drop put_ref(o, b.me, is (slot < 0i64) : 0i64 : b.nodes[slot].d.id);
+    drop put_ref(o, b.me, 0i64);
     if (slot < 0i64) {
-        drop put_home(b);
-        drop put_int32(@b.out, index =>! int32);
-        drop put_int32(@b.out, b.windows.count =>! int32);
-        drop put_faces(@b.out, ROOT_CAN);
-        drop put_text(@b.out, b.name);
-        drop put_uint32(@b.out, (AtspiRole.Application =>! int64) =>! uint32);
-        drop put_text(@b.out, "");
-        drop put_states(@b.out, 0u64);
+        drop put_home(b, o);
+        drop put_int32(o, index =>! int32);
+        drop put_int32(o, b.windows.count =>! int32);
+        drop put_faces(b, o, ROOT_CAN);
+        drop put_text(o, b.name);
+        drop put_uint32(o, (AtspiRole.Application =>! int64) =>! uint32);
+        drop put_text(o, "");
+        drop put_states(o, 0u64);
     }
     else {
-        drop put_ref(@b.out, b.me, parent);
-        drop put_int32(@b.out, index =>! int32);
-        drop put_int32(@b.out, b.nodes[slot].d.children.count =>! int32);
-        drop put_faces(@b.out, raw all_faces(b.nodes[slot].d.can));
-        drop put_text(@b.out, b.nodes[slot].d.name);
-        drop put_uint32(@b.out, (b.nodes[slot].d.role =>! int64) =>! uint32);
-        drop put_text(@b.out, b.nodes[slot].d.description);
-        drop put_states(@b.out, b.nodes[slot].d.states);
+        drop put_ref(o, b.me, parent);
+        drop put_int32(o, index =>! int32);
+        drop put_int32(o, b.nodes[slot].d.children.count =>! int32);
+        drop put_faces(b, o, raw all_faces(b.nodes[slot].d.can));
+        drop put_trusted(o, 115u8, string_bytes(b.nodes[slot].d.name));
+        drop put_uint32(o, (b.nodes[slot].d.role =>! int64) =>! uint32);
+        drop put_trusted(o, 115u8, string_bytes(b.nodes[slot].d.description));
+        drop put_states(o, b.nodes[slot].d.states);
     }
-    drop close_struct(@b.out);
+    drop close_struct(o);
     pass NIL;
 };
 // The registry's desktop, that the application is a child of.
-func:put_home = NIL(Atspi2Bridge->:b) never fails {
-    drop open_struct(@b.out);
-    drop put_text(@b.out, b.home);
-    drop put_path(@b.out, is (string_byte_length(b.home_path) > 0i64) : string_bytes(b.home_path) : string_bytes(NULL_PATH));
-    drop close_struct(@b.out);
+func:put_home = NIL(Atspi2Bridge->:b, FrameEncoder->:o) never fails {
+    drop open_struct(o);
+    drop put_text(o, b.home);
+    drop put_path(o, is (string_byte_length(b.home_path) > 0i64) : string_bytes(b.home_path) : string_bytes(NULL_PATH));
+    drop close_struct(o);
     pass NIL;
 };
 func:index_in = int64(List<int64>->:l, int64:id) never fails {
@@ -348,22 +362,22 @@ func:is_heard = bool(Atspi2Bridge->:b, Said:what, fixed uint8[]:minor) never fai
     }
     pass false;
 };
-func:begin_saying = NIL(Atspi2Bridge->:b, fixed uint8[]:minor, int64:one, int64:two) never fails {
-    drop reset_frame(@b.out);
-    drop put_string(@b.out, minor);
-    drop put_int32(@b.out, one =>! int32);
-    drop put_int32(@b.out, two =>! int32);
-    pass NIL;
+func:begin_saying = FrameEncoder(fixed uint8[]:minor, int64:one, int64:two) never fails {
+    FrameEncoder:o = raw frame_encoder();
+    drop put_string(@o, minor);
+    drop put_int32(@o, one =>! int32);
+    drop put_int32(@o, two =>! int32);
+    pass o;
 };
 // `id`: of the node that it is about, 0 for the application.
-func:end_saying = NIL(Atspi2Bridge->:b, int64:id, Said:what) never fails {
-    drop open_array(@b.out, string_bytes("{sv}"));
-    drop close_array(@b.out);
+func:end_saying = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:id, Said:what) never fails {
+    drop open_array(o, string_bytes("{sv}"));
+    drop close_array(o);
     PathText:p = raw path_text(id);
     string:path = is (id == 0i64) : (raw own(ROOT_PATH)) : (raw own_bytes(p.b[0i64...p.len]));
     int64:k = what =>! int64;
     MessageHead:h = raw signal_head(path, is (k < 10i64) : "org.a11y.atspi.Event.Object" : "org.a11y.atspi.Event.Window", raw said_name(k));
-    Result<NIL>:r = emit_signal(@b.bus, @h, @b.out);
+    Result<NIL>:r = emit_signal(@b.bus, @h, o);
     if (r.is_error) { drop fail_bus(b); }           // whoever listens has stopped reading. Better to start again than to say half of it
     pass NIL;
 };
@@ -373,30 +387,30 @@ func:put_any_ref = NIL(FrameEncoder->:e, string:me, int64:id) never fails { drop
 
 func:say_state = NIL(Atspi2Bridge->:b, int64:id, int64:bit, bool:now_on) never fails {
     if (b.phase != AtspiPhase.Active) { pass NIL; }
-    drop begin_saying(b, raw state_name(bit), is (now_on) : 1i64 : 0i64, 0i64);
-    drop put_nothing(@b.out);
-    drop end_saying(b, id, Said.StateChanged);
+    FrameEncoder:o = raw begin_saying(raw state_name(bit), is (now_on) : 1i64 : 0i64, 0i64);
+    drop put_nothing(@o);
+    drop end_saying(b, @o, id, Said.StateChanged);
     pass NIL;
 };
 func:say_plain = NIL(Atspi2Bridge->:b, int64:id, Said:what, string:minor, int64:one) never fails {
     if (!(raw is_heard(b, what, string_bytes(minor)))) { pass NIL; }
-    drop begin_saying(b, string_bytes(minor), one, 0i64);
-    drop put_nothing(@b.out);
-    drop end_saying(b, id, what);
+    FrameEncoder:o = raw begin_saying(string_bytes(minor), one, 0i64);
+    drop put_nothing(@o);
+    drop end_saying(b, @o, id, what);
     pass NIL;
 };
 func:say_text = NIL(Atspi2Bridge->:b, int64:id, Said:what, string:minor, int64:one, int64:two, fixed uint8[]:text) never fails {
     if (!(raw is_heard(b, what, string_bytes(minor)))) { pass NIL; }
-    drop begin_saying(b, string_bytes(minor), one, two);
-    drop put_any_text(@b.out, text);
-    drop end_saying(b, id, what);
+    FrameEncoder:o = raw begin_saying(string_bytes(minor), one, two);
+    drop put_any_text(@o, text);
+    drop end_saying(b, @o, id, what);
     pass NIL;
 };
 func:say_child = NIL(Atspi2Bridge->:b, int64:id, Said:what, string:minor, int64:index, int64:child) never fails {
     if (!(raw is_heard(b, what, string_bytes(minor)))) { pass NIL; }
-    drop begin_saying(b, string_bytes(minor), index, 0i64);
-    drop put_any_ref(@b.out, b.me, child);
-    drop end_saying(b, id, what);
+    FrameEncoder:o = raw begin_saying(string_bytes(minor), index, 0i64);
+    drop put_any_ref(@o, b.me, child);
+    drop end_saying(b, @o, id, what);
     pass NIL;
 };
 func:is_slow = bool(Atspi2Bridge->:b) never fails { pass (2i64 * (raw conn_queued_bytes(@b.bus)) > b.limits.max_send_queue_bytes); };
@@ -405,11 +419,11 @@ func:say_bounds = NIL(Atspi2Bridge->:b, int64:slot) never fails {
     if (raw is_slow(b)) { b.nodes[slot].late_bounds = true; b.late = true; pass NIL; }
     b.nodes[slot].late_bounds = false;
     AtspiRect:r = b.nodes[slot].d.bounds;
-    drop begin_saying(b, string_bytes(""), 0i64, 0i64);
-    drop open_variant(@b.out, string_bytes("(iiii)"));
-    drop put_rect(@b.out, r);
-    drop close_variant(@b.out);
-    drop end_saying(b, b.nodes[slot].d.id, Said.BoundsChanged);
+    FrameEncoder:o = raw begin_saying(string_bytes(""), 0i64, 0i64);
+    drop open_variant(@o, string_bytes("(iiii)"));
+    drop put_rect(@o, r);
+    drop close_variant(@o);
+    drop end_saying(b, @o, b.nodes[slot].d.id, Said.BoundsChanged);
     pass NIL;
 };
 func:say_caret = NIL(Atspi2Bridge->:b, int64:slot) never fails {
@@ -445,10 +459,10 @@ func:byte_at = int64(Atspi2Bridge->:b, int64:slot, int64:character) never fails 
 
 func:say_cache = NIL(Atspi2Bridge->:b, int64:slot, int64:gone) never fails {
     if (b.phase != AtspiPhase.Active) { pass NIL; }
-    drop reset_frame(@b.out);
-    if (slot >= 0i64) { drop put_item(b, slot, b.nodes[slot].d.parent, raw index_of(b, slot)); } else { drop put_ref(@b.out, b.me, gone); }
+    FrameEncoder:o = raw frame_encoder();
+    if (slot >= 0i64) { drop put_item(b, @o, slot, b.nodes[slot].d.parent, raw index_of(b, slot)); } else { drop put_ref(@o, b.me, gone); }
     MessageHead:h = raw signal_head(CACHE_PATH, "org.a11y.atspi.Cache", is (slot >= 0i64) : "AddAccessible" : "RemoveAccessible");
-    Result<NIL>:r = emit_signal(@b.bus, @h, @b.out);
+    Result<NIL>:r = emit_signal(@b.bus, @h, @o);
     if (r.is_error) { drop fail_bus(b); }
     pass NIL;
 };
@@ -711,11 +725,11 @@ func:say_properties = NIL(Atspi2Bridge->:b, Change->:c) never fails {
     if ((c.bits & NEW_NAME) != 0i64) { drop say_text(b, id, Said.PropertyChange, "accessible-name", 0i64, 0i64, string_bytes(b.nodes[s].d.name)); }
     if ((c.bits & NEW_DESCRIPTION) != 0i64) { drop say_text(b, id, Said.PropertyChange, "accessible-description", 0i64, 0i64, string_bytes(b.nodes[s].d.description)); }
     if (((c.bits & NEW_ROLE) != 0i64) && (raw is_heard(b, Said.PropertyChange, string_bytes("accessible-role")))) {
-        drop begin_saying(b, string_bytes("accessible-role"), 0i64, 0i64);
-        drop open_variant(@b.out, string_bytes("u"));
-        drop put_uint32(@b.out, (b.nodes[s].d.role =>! int64) =>! uint32);
-        drop close_variant(@b.out);
-        drop end_saying(b, id, Said.PropertyChange);
+        FrameEncoder:o = raw begin_saying(string_bytes("accessible-role"), 0i64, 0i64);
+        drop open_variant(@o, string_bytes("u"));
+        drop put_uint32(@o, (b.nodes[s].d.role =>! int64) =>! uint32);
+        drop close_variant(@o);
+        drop end_saying(b, @o, id, Said.PropertyChange);
     }
     if ((c.bits & NEW_PARENT) != 0i64) { drop say_child(b, id, Said.PropertyChange, "accessible-parent", 0i64, b.nodes[s].d.parent); }
     if ((c.bits & NEW_VALUE) != 0i64) { drop say_plain(b, id, Said.PropertyChange, "accessible-value", 0i64); }
@@ -860,7 +874,7 @@ pub func:atspi_publish_tree_update = NIL(Atspi2Bridge->:b, move AtspiTreeUpdate:
         i = i + 1i64;
     }
     drop settle(b);
-    if ((b.phase == AtspiPhase.Active) && ((raw conn_state(@b.bus)) == ConnState.Closed)) { drop take_events(b); }
+    if ((b.phase == AtspiPhase.Active) && ((raw conn_state(@b.bus)) == ConnState.Closed)) { FrameEncoder:o = raw frame_encoder(); drop take_events(b, @o); }
     pass NIL;
 };
 
@@ -875,8 +889,8 @@ func:refuse = NIL(Atspi2Bridge->:b, InboundCallId:call, string:name, string:text
     pass NIL;
 };
 // The answer that is in `out`.
-func:reply = NIL(Atspi2Bridge->:b, InboundCallId:call) never fails {
-    Result<NIL>:r = reply_return(@b.bus, call, @b.out);
+func:reply = NIL(Atspi2Bridge->:b, FrameEncoder->:o, InboundCallId:call) never fails {
+    Result<NIL>:r = reply_return(@b.bus, call, o);
     if (r.is_error) { drop fail_bus(b); }
     pass NIL;
 };
@@ -951,16 +965,16 @@ func:line_at = int64(Atspi2Bridge->:b, int64:slot, int64:byte) never fails {
 };
 func:box_of_line = AtspiRect(Atspi2Bridge->:b, int64:slot, int64:line) never fails { pass (is ((line >= 0i64) && (line < b.nodes[slot].d.text.line_boxes.count)) : b.nodes[slot].d.text.line_boxes[line] : b.nodes[slot].d.bounds); };
 // Bytes `from` to `to` of a node's text, or nothing.
-func:put_piece = NIL(Atspi2Bridge->:b, int64:slot, int64:from, int64:to) never fails {
+func:put_piece = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:slot, int64:from, int64:to) never fails {
     fixed uint8[]:t = string_bytes(b.nodes[slot].d.text.content);
-    if ((from < 0i64) || (to > t.len) || (from >= to)) { drop put_text(@b.out, ""); pass NIL; }
-    drop put_string(@b.out, t[from...to]);
+    if ((from < 0i64) || (to > t.len) || (from >= to)) { drop put_text(o, ""); pass NIL; }
+    drop put_string(o, t[from...to]);
     pass NIL;
 };
-func:put_part = NIL(Atspi2Bridge->:b, int64:slot, TextRange:t) never fails {
-    drop put_piece(b, slot, t.from, t.to);
-    drop put_int32(@b.out, (raw character_at(b, slot, t.from)) =>! int32);
-    drop put_int32(@b.out, (raw character_at(b, slot, t.to)) =>! int32);
+func:put_part = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:slot, TextRange:t) never fails {
+    drop put_piece(b, o, slot, t.from, t.to);
+    drop put_int32(o, (raw character_at(b, slot, t.from)) =>! int32);
+    drop put_int32(o, (raw character_at(b, slot, t.to)) =>! int32);
     pass NIL;
 };
 func:edge_of = Edge(uint32:type) pure never fails {
@@ -971,26 +985,26 @@ func:grain_of = Edge(uint32:type) pure never fails {
     pick (type) { (0u32) { pass Edge.Character; }, (1u32) { pass Edge.WordStart; }, (2u32) { pass Edge.SentenceStart; }, (3u32) { pass Edge.LineStart; }, (*) { pass Edge.ParagraphStart; } }
 };
 // Something is wanted of a node, and the answer is yes.
-func:ask = NIL(Atspi2Bridge->:b, AtspiRequest:request, int64:slot, int64:one, int64:two) never fails {
+func:ask = NIL(Atspi2Bridge->:b, FrameEncoder->:o, AtspiRequest:request, int64:slot, int64:one, int64:two) never fails {
     drop keep(b, AtspiNews.Asked, request, b.nodes[slot].d.id, one, two);
-    drop put_bool(@b.out, true);
+    drop put_bool(o, true);
     pass NIL;
 };
 func:put_no_attributes = NIL(FrameEncoder->:e) never fails { drop open_array(e, string_bytes("{ss}")); drop close_array(e); pass NIL; };
 
-func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_text = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
     int64:n = b.nodes[s].places.characters;
     if (raw is_text(member, "GetStringAtOffset")) {
         int64:at = raw byte_at(b, s, raw offset_or_end(raw get_int32(m, @r), n));
-        drop put_part(b, s, raw part_at(string_bytes(b.nodes[s].d.text.content), @b.nodes[s].d.text.lines, raw grain_of(raw get_uint32(m, @r)), at, 0i64));
+        drop put_part(b, o, s, raw part_at(string_bytes(b.nodes[s].d.text.content), @b.nodes[s].d.text.lines, raw grain_of(raw get_uint32(m, @r)), at, 0i64));
         pass NIL;
     }
     bool:before_it = raw is_text(member, "GetTextBeforeOffset");
     bool:after_it = raw is_text(member, "GetTextAfterOffset");
     if (before_it || after_it || (raw is_text(member, "GetTextAtOffset"))) {
         int64:at = raw byte_at(b, s, raw offset_or_end(raw get_int32(m, @r), n));
-        drop put_part(b, s, raw part_at(string_bytes(b.nodes[s].d.text.content), @b.nodes[s].d.text.lines, raw edge_of(raw get_uint32(m, @r)), at, is (before_it) : -1i64 : (is (after_it) : 1i64 : 0i64)));
+        drop put_part(b, o, s, raw part_at(string_bytes(b.nodes[s].d.text.content), @b.nodes[s].d.text.lines, raw edge_of(raw get_uint32(m, @r)), at, is (before_it) : -1i64 : (is (after_it) : 1i64 : 0i64)));
         pass NIL;
     }
     if (raw is_text(member, "GetText")) {
@@ -998,27 +1012,27 @@ func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed ui
         int64:to = raw offset_or_end(raw get_int32(m, @r), n);
         int64:x = raw byte_at(b, s, from);
         int64:y = raw byte_at(b, s, to);
-        drop put_piece(b, s, x, y);
+        drop put_piece(b, o, s, x, y);
         pass NIL;
     }
     if (raw is_text(member, "GetCharacterAtOffset")) {
         int64:at = (raw get_int32(m, @r)) => int64;
-        drop put_int32(@b.out, (is ((at < 0i64) || (at >= n)) : 0u32 : (raw point_at(string_bytes(b.nodes[s].d.text.content), raw byte_at(b, s, at)))) =>! int32);
+        drop put_int32(o, (is ((at < 0i64) || (at >= n)) : 0u32 : (raw point_at(string_bytes(b.nodes[s].d.text.content), raw byte_at(b, s, at)))) =>! int32);
         pass NIL;
     }
     int64:from = b.nodes[s].d.text.selected_from;
     int64:to = b.nodes[s].d.text.selected_to;
-    if (raw is_text(member, "GetNSelections")) { drop put_int32(@b.out, is (to > from) : 1i32 : 0i32); pass NIL; }
+    if (raw is_text(member, "GetNSelections")) { drop put_int32(o, is (to > from) : 1i32 : 0i32); pass NIL; }
     if (raw is_text(member, "GetSelection")) {
         bool:there = ((to > from) && ((raw get_int32(m, @r)) == 0i32));
-        drop put_int32(@b.out, (is (there) : (raw character_at(b, s, from)) : 0i64) =>! int32);
-        drop put_int32(@b.out, (is (there) : (raw character_at(b, s, to)) : 0i64) =>! int32);
+        drop put_int32(o, (is (there) : (raw character_at(b, s, from)) : 0i64) =>! int32);
+        drop put_int32(o, (is (there) : (raw character_at(b, s, to)) : 0i64) =>! int32);
         pass NIL;
     }
     if (raw is_text(member, "SetCaretOffset")) {
         int64:at = (raw get_int32(m, @r)) => int64;
-        if ((at < 0i64) || (at > n)) { drop put_bool(@b.out, false); pass NIL; }
-        drop ask(b, AtspiRequest.SetCaret, s, raw byte_at(b, s, at), 0i64);
+        if ((at < 0i64) || (at > n)) { drop put_bool(o, false); pass NIL; }
+        drop ask(b, o, AtspiRequest.SetCaret, s, raw byte_at(b, s, at), 0i64);
         pass NIL;
     }
     bool:adds = raw is_text(member, "AddSelection");
@@ -1027,22 +1041,22 @@ func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed ui
         int64:x = (raw get_int32(m, @r)) => int64;
         int64:y = raw offset_or_end(raw get_int32(m, @r), n);
         // There is one selection at most
-        if ((which != 0i64) || (x < 0i64) || (x > n) || (adds && (to > from))) { drop put_bool(@b.out, false); pass NIL; }
-        drop ask(b, AtspiRequest.SetSelection, s, raw byte_at(b, s, is (x < y) : x : y), raw byte_at(b, s, is (x < y) : y : x));
+        if ((which != 0i64) || (x < 0i64) || (x > n) || (adds && (to > from))) { drop put_bool(o, false); pass NIL; }
+        drop ask(b, o, AtspiRequest.SetSelection, s, raw byte_at(b, s, is (x < y) : x : y), raw byte_at(b, s, is (x < y) : y : x));
         pass NIL;
     }
     if (raw is_text(member, "RemoveSelection")) {
-        if (((raw get_int32(m, @r)) != 0i32) || (to <= from)) { drop put_bool(@b.out, false); pass NIL; }
-        drop ask(b, AtspiRequest.SetSelection, s, b.nodes[s].d.text.caret, b.nodes[s].d.text.caret);
+        if (((raw get_int32(m, @r)) != 0i32) || (to <= from)) { drop put_bool(o, false); pass NIL; }
+        drop ask(b, o, AtspiRequest.SetSelection, s, b.nodes[s].d.text.caret, b.nodes[s].d.text.caret);
         pass NIL;
     }
-    if ((raw is_text(member, "GetAttributes")) || (raw is_text(member, "GetAttributeRun"))) { drop put_no_attributes(@b.out); drop put_int32(@b.out, 0i32); drop put_int32(@b.out, n =>! int32); pass NIL; }
-    if ((raw is_text(member, "GetDefaultAttributes")) || (raw is_text(member, "GetDefaultAttributeSet"))) { drop put_no_attributes(@b.out); pass NIL; }
-    if (raw is_text(member, "GetAttributeValue")) { drop put_text(@b.out, ""); pass NIL; }
+    if ((raw is_text(member, "GetAttributes")) || (raw is_text(member, "GetAttributeRun"))) { drop put_no_attributes(o); drop put_int32(o, 0i32); drop put_int32(o, n =>! int32); pass NIL; }
+    if ((raw is_text(member, "GetDefaultAttributes")) || (raw is_text(member, "GetDefaultAttributeSet"))) { drop put_no_attributes(o); pass NIL; }
+    if (raw is_text(member, "GetAttributeValue")) { drop put_text(o, ""); pass NIL; }
     if (raw is_text(member, "GetCharacterExtents")) {
         int64:at = raw byte_at(b, s, (raw get_int32(m, @r)) => int64);
         AtspiRect:box = is (at == b.nodes[s].d.text.caret) : b.nodes[s].d.text.caret_box : (raw box_of_line(b, s, raw line_at(b, s, at)));
-        drop put_plain_rect(@b.out, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))));
+        drop put_plain_rect(o, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))));
         pass NIL;
     }
     if (raw is_text(member, "GetRangeExtents")) {
@@ -1052,21 +1066,21 @@ func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed ui
         int64:k = raw line_at(b, s, x);
         int64:last = raw line_at(b, s, is (y > x) : y - 1i64 : x);
         while (k <= last) decreases (last - k) { box = raw joined(box, raw box_of_line(b, s, k)); k = k + 1i64; }
-        drop put_plain_rect(@b.out, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))));
+        drop put_plain_rect(o, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))));
         pass NIL;
     }
     if (raw is_text(member, "GetOffsetAtPoint")) {
         int64:x = (raw get_int32(m, @r)) => int64;
         int64:y = (raw get_int32(m, @r)) => int64;
-        Offset:o = raw offset_for(b, s, raw get_uint32(m, @r));
+        Offset:away = raw offset_for(b, s, raw get_uint32(m, @r));
         int64:found = -1i64;
-        if (raw has_point(b.nodes[s].d.text.caret_box, x + o.x, y + o.y)) { found = b.nodes[s].d.text.caret; }
+        if (raw has_point(b.nodes[s].d.text.caret_box, x + away.x, y + away.y)) { found = b.nodes[s].d.text.caret; }
         int64:k = 0i64;
         while ((found < 0i64) && (k < b.nodes[s].d.text.line_boxes.count) && (k < b.nodes[s].d.text.lines.count)) decreases (b.nodes[s].d.text.line_boxes.count - k) {
-            if (raw has_point(b.nodes[s].d.text.line_boxes[k], x + o.x, y + o.y)) { found = b.nodes[s].d.text.lines[k]; }
+            if (raw has_point(b.nodes[s].d.text.line_boxes[k], x + away.x, y + away.y)) { found = b.nodes[s].d.text.lines[k]; }
             k = k + 1i64;
         }
-        drop put_int32(@b.out, (is (found < 0i64) : -1i64 : (raw character_at(b, s, found))) =>! int32);
+        drop put_int32(o, (is (found < 0i64) : -1i64 : (raw character_at(b, s, found))) =>! int32);
         pass NIL;
     }
     if (raw is_text(member, "GetBoundedRanges")) {
@@ -1075,10 +1089,10 @@ func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed ui
         c.y = (raw get_int32(m, @r)) => int64;
         c.w = (raw get_int32(m, @r)) => int64;
         c.h = (raw get_int32(m, @r)) => int64;
-        Offset:o = raw offset_for(b, s, raw get_uint32(m, @r));
-        c.x = c.x + o.x;
-        c.y = c.y + o.y;
-        drop open_array(@b.out, string_bytes("(iisv)"));
+        Offset:away = raw offset_for(b, s, raw get_uint32(m, @r));
+        c.x = c.x + away.x;
+        c.y = c.y + away.y;
+        drop open_array(o, string_bytes("(iisv)"));
         int64:k = 0i64;
         int64:count = b.nodes[s].d.text.lines.count;
         while ((k < count) && (k < b.nodes[s].d.text.line_boxes.count)) decreases (count - k) {
@@ -1086,50 +1100,50 @@ func:answer_text = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed ui
             if ((l.x < c.x + c.w) && (c.x < l.x + l.w) && (l.y < c.y + c.h) && (c.y < l.y + l.h)) {
                 int64:x = b.nodes[s].d.text.lines[k];
                 int64:y = is (k + 1i64 < count) : b.nodes[s].d.text.lines[k + 1i64] : string_byte_length(b.nodes[s].d.text.content);
-                drop open_struct(@b.out);
-                drop put_int32(@b.out, (raw character_at(b, s, x)) =>! int32);
-                drop put_int32(@b.out, (raw character_at(b, s, y)) =>! int32);
-                drop put_piece(b, s, x, y);
-                drop put_nothing(@b.out);
-                drop close_struct(@b.out);
+                drop open_struct(o);
+                drop put_int32(o, (raw character_at(b, s, x)) =>! int32);
+                drop put_int32(o, (raw character_at(b, s, y)) =>! int32);
+                drop put_piece(b, o, s, x, y);
+                drop put_nothing(o);
+                drop close_struct(o);
             }
             k = k + 1i64;
         }
-        drop close_array(@b.out);
+        drop close_array(o);
         pass NIL;
     }
     if (raw is_text(member, "ScrollSubstringTo")) {
         int64:at = raw byte_at(b, s, (raw get_int32(m, @r)) => int64);
         int32:end_of_it = raw get_int32(m, @r);
-        drop ask(b, AtspiRequest.ScrollTo, s, (raw get_uint32(m, @r)) => int64, at);
+        drop ask(b, o, AtspiRequest.ScrollTo, s, (raw get_uint32(m, @r)) => int64, at);
         pass NIL;
     }
-    drop put_bool(@b.out, false);                       // ScrollSubstringToPoint
+    drop put_bool(o, false);                       // ScrollSubstringToPoint
     pass NIL;
 };
 func:offset_or_end = int64(int32:offset, int64:n) pure never fails { int64:v = offset => int64; pass (is ((v < 0i64) || (v > n)) : n : v); };
 func:put_plain_rect = NIL(FrameEncoder->:e, AtspiRect:r) never fails { drop put_int32(e, r.x =>! int32); drop put_int32(e, r.y =>! int32); drop put_int32(e, r.w =>! int32); drop put_int32(e, r.h =>! int32); pass NIL; };
 
-func:answer_edit = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_edit = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
     int64:n = b.nodes[s].places.characters;
     int64:id = b.nodes[s].d.id;
-    if (raw is_text(member, "SetTextContents")) { drop keep_text(b, AtspiRequest.SetText, id, 0i64, raw span_of(m, raw get_text(m, @r))); drop put_bool(@b.out, true); pass NIL; }
+    if (raw is_text(member, "SetTextContents")) { drop keep_text(b, AtspiRequest.SetText, id, 0i64, raw span_of(m, raw get_text(m, @r))); drop put_bool(o, true); pass NIL; }
     if (raw is_text(member, "InsertText")) {
         int64:at = raw byte_at(b, s, raw offset_or_end(raw get_int32(m, @r), n));
         fixed uint8[]:t = raw span_of(m, raw get_text(m, @r));
         int64:most = (raw get_int32(m, @r)) => int64;           // characters of it
         TextPlaces:p = raw places_of(t);
         drop keep_text(b, AtspiRequest.InsertText, id, at, raw span_of(t, Span{ at: 0i64, len: is ((most < 0i64) || (most >= p.characters)) : t.len : (raw byte_of(t, @p, most)) }));
-        drop put_bool(@b.out, true);
+        drop put_bool(o, true);
         pass NIL;
     }
     int64:from = raw byte_at(b, s, raw offset_or_end(raw get_int32(m, @r), n));
-    if (raw is_text(member, "PasteText")) { drop ask(b, AtspiRequest.PasteText, s, from, 0i64); pass NIL; }
+    if (raw is_text(member, "PasteText")) { drop ask(b, o, AtspiRequest.PasteText, s, from, 0i64); pass NIL; }
     int64:to = raw byte_at(b, s, raw offset_or_end(raw get_int32(m, @r), n));
     if (from > to) { int64:x = from; from = to; to = x; }
     if (raw is_text(member, "CopyText")) { drop keep(b, AtspiNews.Asked, AtspiRequest.CopyText, id, from, to); pass NIL; }                 // the only one without an answer
-    drop ask(b, is (raw is_text(member, "CutText")) : AtspiRequest.CutText : AtspiRequest.DeleteText, s, from, to);
+    drop ask(b, o, is (raw is_text(member, "CutText")) : AtspiRequest.CutText : AtspiRequest.DeleteText, s, from, to);
     pass NIL;
 };
 
@@ -1152,17 +1166,17 @@ func:child_at = int64(Atspi2Bridge->:b, int64:s, int64:index) never fails {
     if (s < 0i64) { pass (is ((index < 0i64) || (index >= b.windows.count)) : -1i64 : (raw find(b, b.windows[index]))); }
     pass (is ((index < 0i64) || (index >= b.nodes[s].d.children.count)) : -1i64 : (raw find(b, b.nodes[s].d.children[index])));
 };
-func:answer_selection = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_selection = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
-    if (raw is_text(member, "SelectAll")) { drop ask(b, AtspiRequest.SelectAll, s, 0i64, 0i64); pass NIL; }
-    if (raw is_text(member, "ClearSelection")) { drop ask(b, AtspiRequest.DeselectAll, s, 0i64, 0i64); pass NIL; }
+    if (raw is_text(member, "SelectAll")) { drop ask(b, o, AtspiRequest.SelectAll, s, 0i64, 0i64); pass NIL; }
+    if (raw is_text(member, "ClearSelection")) { drop ask(b, o, AtspiRequest.DeselectAll, s, 0i64, 0i64); pass NIL; }
     int64:index = (raw get_int32(m, @r)) => int64;
-    if (raw is_text(member, "GetSelectedChild")) { Chosen:x = raw chosen_child(b, s, index); drop put_ref(@b.out, b.me, is (x.slot < 0i64) : -1i64 : b.nodes[x.slot].d.id); pass NIL; }
+    if (raw is_text(member, "GetSelectedChild")) { Chosen:x = raw chosen_child(b, s, index); drop put_ref(o, b.me, is (x.slot < 0i64) : -1i64 : b.nodes[x.slot].d.id); pass NIL; }
     int64:c = raw child_at(b, s, index);
     if (raw is_text(member, "DeselectSelectedChild")) { Chosen:x = raw chosen_child(b, s, index); c = x.slot; }
-    if (raw is_text(member, "IsChildSelected")) { drop put_bool(@b.out, is (c < 0i64) : false : (raw has_state(b.nodes[c].d.states, AtspiState.Selected))); pass NIL; }
-    if (c < 0i64) { drop put_bool(@b.out, false); pass NIL; }
-    drop ask(b, is (raw is_text(member, "SelectChild")) : AtspiRequest.SelectChild : AtspiRequest.DeselectChild, s, b.nodes[c].d.id, 0i64);
+    if (raw is_text(member, "IsChildSelected")) { drop put_bool(o, is (c < 0i64) : false : (raw has_state(b.nodes[c].d.states, AtspiState.Selected))); pass NIL; }
+    if (c < 0i64) { drop put_bool(o, false); pass NIL; }
+    drop ask(b, o, is (raw is_text(member, "SelectChild")) : AtspiRequest.SelectChild : AtspiRequest.DeselectChild, s, b.nodes[c].d.id, 0i64);
     pass NIL;
 };
 
@@ -1230,59 +1244,59 @@ func:chosen_lines = List<int64>(Atspi2Bridge->:b, int64:s, bool:columns) never f
     while (i < yes.count) decreases (yes.count - i) { if ((raw index_in(@no, yes[i])) < 0i64) { drop list_push(@out, yes[i]); } i = i + 1i64; }
     pass (move(out));
 };
-func:put_cell_ref = NIL(Atspi2Bridge->:b, int64:c) never fails { drop put_ref(@b.out, b.me, is (c < 0i64) : -1i64 : b.nodes[c].d.id); pass NIL; };
-func:put_name_of = NIL(Atspi2Bridge->:b, int64:c) never fails { if (c < 0i64) { drop put_text(@b.out, ""); } else { drop put_text(@b.out, b.nodes[c].d.name); } pass NIL; };
-func:answer_table = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:put_cell_ref = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:c) never fails { drop put_ref(o, b.me, is (c < 0i64) : -1i64 : b.nodes[c].d.id); pass NIL; };
+func:put_name_of = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:c) never fails { if (c < 0i64) { drop put_text(o, ""); } else { drop put_text(o, b.nodes[c].d.name); } pass NIL; };
+func:answer_table = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
     int64:columns = b.nodes[s].d.table.columns;
     bool:of_rows = raw is_text(member, "GetSelectedRows");
     if (of_rows || (raw is_text(member, "GetSelectedColumns"))) {
         List<int64>:l = raw chosen_lines(b, s, !of_rows);
-        drop open_array(@b.out, string_bytes("i"));
+        drop open_array(o, string_bytes("i"));
         int64:i = 0i64;
-        while (i < l.count) decreases (l.count - i) { drop put_int32(@b.out, l[i] =>! int32); i = i + 1i64; }
-        drop close_array(@b.out);
+        while (i < l.count) decreases (l.count - i) { drop put_int32(o, l[i] =>! int32); i = i + 1i64; }
+        drop close_array(o);
         pass NIL;
     }
     int64:x = (raw get_int32(m, @r)) => int64;
     if ((raw is_text(member, "GetRowAtIndex")) || (raw is_text(member, "GetColumnAtIndex"))) {
         bool:out_of_it = ((x < 0i64) || (columns <= 0i64) || (x >= columns * b.nodes[s].d.table.rows));
-        drop put_int32(@b.out, (is (out_of_it) : -1i64 : (is (raw is_text(member, "GetRowAtIndex")) : x / columns : x % columns)) =>! int32);
+        drop put_int32(o, (is (out_of_it) : -1i64 : (is (raw is_text(member, "GetRowAtIndex")) : x / columns : x % columns)) =>! int32);
         pass NIL;
     }
     if (raw is_text(member, "GetRowColumnExtentsAtIndex")) {
         int64:row = is (columns > 0i64) : x / columns : 0i64;
         int64:column = is (columns > 0i64) : x % columns : 0i64;
         int64:c = is ((x < 0i64) || (columns <= 0i64)) : -1i64 : (raw cell_at(b, s, row, column, Sort.Any));
-        drop put_bool(@b.out, c >= 0i64);
+        drop put_bool(o, c >= 0i64);
         AtspiCell:p = is (c < 0i64) : AtspiCell{ row: 0i64, column: 0i64, row_span: 0i64, column_span: 0i64 } : b.nodes[c].d.cell;
-        drop put_int32(@b.out, p.row =>! int32);
-        drop put_int32(@b.out, p.column =>! int32);
-        drop put_int32(@b.out, p.row_span =>! int32);
-        drop put_int32(@b.out, p.column_span =>! int32);
-        drop put_bool(@b.out, is (c < 0i64) : false : (raw cell_is_chosen(b, c)));
+        drop put_int32(o, p.row =>! int32);
+        drop put_int32(o, p.column =>! int32);
+        drop put_int32(o, p.row_span =>! int32);
+        drop put_int32(o, p.column_span =>! int32);
+        drop put_bool(o, is (c < 0i64) : false : (raw cell_is_chosen(b, c)));
         pass NIL;
     }
-    if (raw is_text(member, "GetRowHeader")) { drop put_cell_ref(b, raw cell_at(b, s, x, -1i64, Sort.RowHead)); pass NIL; }
-    if (raw is_text(member, "GetColumnHeader")) { drop put_cell_ref(b, raw cell_at(b, s, -1i64, x, Sort.ColumnHead)); pass NIL; }
-    if (raw is_text(member, "GetRowDescription")) { drop put_name_of(b, raw cell_at(b, s, x, -1i64, Sort.RowHead)); pass NIL; }
-    if (raw is_text(member, "GetColumnDescription")) { drop put_name_of(b, raw cell_at(b, s, -1i64, x, Sort.ColumnHead)); pass NIL; }
+    if (raw is_text(member, "GetRowHeader")) { drop put_cell_ref(b, o, raw cell_at(b, s, x, -1i64, Sort.RowHead)); pass NIL; }
+    if (raw is_text(member, "GetColumnHeader")) { drop put_cell_ref(b, o, raw cell_at(b, s, -1i64, x, Sort.ColumnHead)); pass NIL; }
+    if (raw is_text(member, "GetRowDescription")) { drop put_name_of(b, o, raw cell_at(b, s, x, -1i64, Sort.RowHead)); pass NIL; }
+    if (raw is_text(member, "GetColumnDescription")) { drop put_name_of(b, o, raw cell_at(b, s, -1i64, x, Sort.ColumnHead)); pass NIL; }
     bool:of_row = raw is_text(member, "IsRowSelected");
-    if (of_row || (raw is_text(member, "IsColumnSelected"))) { List<int64>:l = raw chosen_lines(b, s, !of_row); drop put_bool(@b.out, (raw index_in(@l, x)) >= 0i64); pass NIL; }
+    if (of_row || (raw is_text(member, "IsColumnSelected"))) { List<int64>:l = raw chosen_lines(b, s, !of_row); drop put_bool(o, (raw index_in(@l, x)) >= 0i64); pass NIL; }
     if ((raw is_text(member, "AddRowSelection")) || (raw is_text(member, "RemoveRowSelection"))) {
-        if ((x < 0i64) || (x >= b.nodes[s].d.table.rows)) { drop put_bool(@b.out, false); pass NIL; }
-        drop ask(b, is (raw is_text(member, "AddRowSelection")) : AtspiRequest.SelectRow : AtspiRequest.DeselectRow, s, x, 0i64);
+        if ((x < 0i64) || (x >= b.nodes[s].d.table.rows)) { drop put_bool(o, false); pass NIL; }
+        drop ask(b, o, is (raw is_text(member, "AddRowSelection")) : AtspiRequest.SelectRow : AtspiRequest.DeselectRow, s, x, 0i64);
         pass NIL;
     }
-    if ((raw is_text(member, "AddColumnSelection")) || (raw is_text(member, "RemoveColumnSelection"))) { drop put_bool(@b.out, false); pass NIL; }
+    if ((raw is_text(member, "AddColumnSelection")) || (raw is_text(member, "RemoveColumnSelection"))) { drop put_bool(o, false); pass NIL; }
     // Two numbers
     int64:y = (raw get_int32(m, @r)) => int64;
-    if (raw is_text(member, "GetIndexAt")) { drop put_int32(@b.out, (is ((x < 0i64) || (y < 0i64) || (x >= b.nodes[s].d.table.rows) || (y >= columns)) : -1i64 : (x * columns) + y) =>! int32); pass NIL; }
+    if (raw is_text(member, "GetIndexAt")) { drop put_int32(o, (is ((x < 0i64) || (y < 0i64) || (x >= b.nodes[s].d.table.rows) || (y >= columns)) : -1i64 : (x * columns) + y) =>! int32); pass NIL; }
     int64:c = is ((x < 0i64) || (y < 0i64)) : -1i64 : (raw cell_at(b, s, x, y, Sort.Any));
-    if (raw is_text(member, "GetAccessibleAt")) { drop put_cell_ref(b, c); pass NIL; }
-    if (raw is_text(member, "GetRowExtentAt")) { drop put_int32(@b.out, (is (c < 0i64) : 0i64 : b.nodes[c].d.cell.row_span) =>! int32); pass NIL; }
-    if (raw is_text(member, "GetColumnExtentAt")) { drop put_int32(@b.out, (is (c < 0i64) : 0i64 : b.nodes[c].d.cell.column_span) =>! int32); pass NIL; }
-    drop put_bool(@b.out, is (c < 0i64) : false : (raw cell_is_chosen(b, c)));             // IsSelected
+    if (raw is_text(member, "GetAccessibleAt")) { drop put_cell_ref(b, o, c); pass NIL; }
+    if (raw is_text(member, "GetRowExtentAt")) { drop put_int32(o, (is (c < 0i64) : 0i64 : b.nodes[c].d.cell.row_span) =>! int32); pass NIL; }
+    if (raw is_text(member, "GetColumnExtentAt")) { drop put_int32(o, (is (c < 0i64) : 0i64 : b.nodes[c].d.cell.column_span) =>! int32); pass NIL; }
+    drop put_bool(o, is (c < 0i64) : false : (raw cell_is_chosen(b, c)));             // IsSelected
     pass NIL;
 };
 func:table_of = int64(Atspi2Bridge->:b, int64:s) never fails {
@@ -1296,41 +1310,41 @@ func:table_of = int64(Atspi2Bridge->:b, int64:s) never fails {
     }
     pass -1i64;
 };
-func:answer_cell = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member) never fails {
+func:answer_cell = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member) never fails {
     AtspiCell:p = b.nodes[s].d.cell;
     if (raw is_text(member, "GetRowColumnSpan")) {
-        drop put_bool(@b.out, true);
-        drop put_int32(@b.out, p.row =>! int32);
-        drop put_int32(@b.out, p.column =>! int32);
-        drop put_int32(@b.out, p.row_span =>! int32);
-        drop put_int32(@b.out, p.column_span =>! int32);
+        drop put_bool(o, true);
+        drop put_int32(o, p.row =>! int32);
+        drop put_int32(o, p.column =>! int32);
+        drop put_int32(o, p.row_span =>! int32);
+        drop put_int32(o, p.column_span =>! int32);
         pass NIL;
     }
     int64:t = raw table_of(b, s);
     bool:of_column = raw is_text(member, "GetColumnHeaderCells");
     int64:c = is (t < 0i64) : -1i64 : (is (of_column) : (raw cell_at(b, t, -1i64, p.column, Sort.ColumnHead)) : (raw cell_at(b, t, p.row, -1i64, Sort.RowHead)));
-    drop open_array(@b.out, string_bytes("(so)"));
-    if ((c >= 0i64) && (c != s)) { drop put_cell_ref(b, c); }
-    drop close_array(@b.out);
+    drop open_array(o, string_bytes("(so)"));
+    if ((c >= 0i64) && (c != s)) { drop put_cell_ref(b, o, c); }
+    drop close_array(o);
     pass NIL;
 };
 
 // --- Everything else
 
-func:answer_accessible = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_accessible = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
-    if (raw is_text(member, "GetChildAtIndex")) { int64:c = raw child_at(b, s, (raw get_int32(m, @r)) => int64); drop put_cell_ref(b, c); pass NIL; }
+    if (raw is_text(member, "GetChildAtIndex")) { int64:c = raw child_at(b, s, (raw get_int32(m, @r)) => int64); drop put_cell_ref(b, o, c); pass NIL; }
     if (raw is_text(member, "GetChildren")) {
-        drop open_array(@b.out, string_bytes("(so)"));
+        drop open_array(o, string_bytes("(so)"));
         int64:n = is (s < 0i64) : b.windows.count : b.nodes[s].d.children.count;
         int64:i = 0i64;
-        while (i < n) decreases (n - i) { drop put_ref(@b.out, b.me, is (s < 0i64) : b.windows[i] : b.nodes[s].d.children[i]); i = i + 1i64; }
-        drop close_array(@b.out);
+        while (i < n) decreases (n - i) { drop put_ref(o, b.me, is (s < 0i64) : b.windows[i] : b.nodes[s].d.children[i]); i = i + 1i64; }
+        drop close_array(o);
         pass NIL;
     }
-    if (raw is_text(member, "GetIndexInParent")) { drop put_int32(@b.out, (raw index_of(b, s)) =>! int32); pass NIL; }
+    if (raw is_text(member, "GetIndexInParent")) { drop put_int32(o, (raw index_of(b, s)) =>! int32); pass NIL; }
     if (raw is_text(member, "GetRelationSet")) {
-        drop open_array(@b.out, string_bytes("(ua(so))"));
+        drop open_array(o, string_bytes("(ua(so))"));
         int64:n = is (s < 0i64) : 0i64 : b.nodes[s].d.relations.count;
         int64:i = 0i64;
         while (i < n) decreases (n - i) {
@@ -1340,91 +1354,91 @@ func:answer_accessible = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fi
             int64:k = 0i64;
             while (k < i) decreases (i - k) { if (b.nodes[s].d.relations[k].type == type) { first = false; } k = k + 1i64; }
             if (first) {
-                drop open_struct(@b.out);
-                drop put_uint32(@b.out, (type =>! int64) =>! uint32);
-                drop open_array(@b.out, string_bytes("(so)"));
+                drop open_struct(o);
+                drop put_uint32(o, (type =>! int64) =>! uint32);
+                drop open_array(o, string_bytes("(so)"));
                 k = i;
-                while (k < n) decreases (n - k) { if ((b.nodes[s].d.relations[k].type == type) && ((raw find(b, b.nodes[s].d.relations[k].target)) >= 0i64)) { drop put_ref(@b.out, b.me, b.nodes[s].d.relations[k].target); } k = k + 1i64; }
-                drop close_array(@b.out);
-                drop close_struct(@b.out);
+                while (k < n) decreases (n - k) { if ((b.nodes[s].d.relations[k].type == type) && ((raw find(b, b.nodes[s].d.relations[k].target)) >= 0i64)) { drop put_ref(o, b.me, b.nodes[s].d.relations[k].target); } k = k + 1i64; }
+                drop close_array(o);
+                drop close_struct(o);
             }
             i = i + 1i64;
         }
-        drop close_array(@b.out);
+        drop close_array(o);
         pass NIL;
     }
     AtspiRole:role = is (s < 0i64) : AtspiRole.Application : b.nodes[s].d.role;
-    if (raw is_text(member, "GetRole")) { drop put_uint32(@b.out, (role =>! int64) =>! uint32); pass NIL; }
-    if ((raw is_text(member, "GetRoleName")) || (raw is_text(member, "GetLocalizedRoleName"))) { drop put_string(@b.out, raw role_name(role)); pass NIL; }
-    if (raw is_text(member, "GetState")) { drop put_states(@b.out, is (s < 0i64) : 0u64 : b.nodes[s].d.states); pass NIL; }
+    if (raw is_text(member, "GetRole")) { drop put_uint32(o, (role =>! int64) =>! uint32); pass NIL; }
+    if ((raw is_text(member, "GetRoleName")) || (raw is_text(member, "GetLocalizedRoleName"))) { drop put_string(o, raw role_name(role)); pass NIL; }
+    if (raw is_text(member, "GetState")) { drop put_states(o, is (s < 0i64) : 0u64 : b.nodes[s].d.states); pass NIL; }
     if (raw is_text(member, "GetAttributes")) {
-        drop open_array(@b.out, string_bytes("{ss}"));
+        drop open_array(o, string_bytes("{ss}"));
         int64:n = is (s < 0i64) : 0i64 : b.nodes[s].d.attributes.count;
         int64:i = 0i64;
         while (i < n) decreases (n - i) {
-            drop open_pair(@b.out);
-            drop put_text(@b.out, b.nodes[s].d.attributes[i].key);
-            drop put_text(@b.out, b.nodes[s].d.attributes[i].value);
-            drop close_pair(@b.out);
+            drop open_pair(o);
+            drop put_text(o, b.nodes[s].d.attributes[i].key);
+            drop put_text(o, b.nodes[s].d.attributes[i].value);
+            drop close_pair(o);
             i = i + 1i64;
         }
-        drop close_array(@b.out);
+        drop close_array(o);
         pass NIL;
     }
-    if (raw is_text(member, "GetApplication")) { drop put_ref(@b.out, b.me, 0i64); pass NIL; }
-    drop put_faces(@b.out, raw can_of(b, s));             // GetInterfaces
+    if (raw is_text(member, "GetApplication")) { drop put_ref(o, b.me, 0i64); pass NIL; }
+    drop put_faces(b, o, raw can_of(b, s));             // GetInterfaces
     pass NIL;
 };
-func:answer_component = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_component = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
     AtspiRect:box = b.nodes[s].d.bounds;
     bool:contains = raw is_text(member, "Contains");
     if (contains || (raw is_text(member, "GetAccessibleAtPoint"))) {
         int64:x = (raw get_int32(m, @r)) => int64;
         int64:y = (raw get_int32(m, @r)) => int64;
-        Offset:o = raw offset_for(b, s, raw get_uint32(m, @r));
-        if (contains) { drop put_bool(@b.out, raw has_point(box, x + o.x, y + o.y)); } else { drop put_cell_ref(b, raw node_under(b, s, x + o.x, y + o.y)); }
+        Offset:away = raw offset_for(b, s, raw get_uint32(m, @r));
+        if (contains) { drop put_bool(o, raw has_point(box, x + away.x, y + away.y)); } else { drop put_cell_ref(b, o, raw node_under(b, s, x + away.x, y + away.y)); }
         pass NIL;
     }
-    if (raw is_text(member, "GetExtents")) { drop put_rect(@b.out, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r)))); pass NIL; }
-    if (raw is_text(member, "GetPosition")) { AtspiRect:p = raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))); drop put_int32(@b.out, p.x =>! int32); drop put_int32(@b.out, p.y =>! int32); pass NIL; }
-    if (raw is_text(member, "GetSize")) { drop put_int32(@b.out, box.w =>! int32); drop put_int32(@b.out, box.h =>! int32); pass NIL; }
-    if (raw is_text(member, "GetLayer")) { drop put_uint32(@b.out, is (b.nodes[s].d.parent == 0i64) : 7u32 : 3u32); pass NIL; }          // a window, or a widget in one
-    if (raw is_text(member, "GetMDIZOrder")) { drop put_int16(@b.out, 0i16); pass NIL; }
-    if (raw is_text(member, "GetAlpha")) { drop put_double(@b.out, raw double_of(MILLION)); pass NIL; }
+    if (raw is_text(member, "GetExtents")) { drop put_rect(o, raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r)))); pass NIL; }
+    if (raw is_text(member, "GetPosition")) { AtspiRect:p = raw moved(box, raw offset_for(b, s, raw get_uint32(m, @r))); drop put_int32(o, p.x =>! int32); drop put_int32(o, p.y =>! int32); pass NIL; }
+    if (raw is_text(member, "GetSize")) { drop put_int32(o, box.w =>! int32); drop put_int32(o, box.h =>! int32); pass NIL; }
+    if (raw is_text(member, "GetLayer")) { drop put_uint32(o, is (b.nodes[s].d.parent == 0i64) : 7u32 : 3u32); pass NIL; }          // a window, or a widget in one
+    if (raw is_text(member, "GetMDIZOrder")) { drop put_int16(o, 0i16); pass NIL; }
+    if (raw is_text(member, "GetAlpha")) { drop put_double(o, raw double_of(MILLION)); pass NIL; }
     if (raw is_text(member, "GrabFocus")) {
-        if (!(raw has_state(b.nodes[s].d.states, AtspiState.Focusable))) { drop put_bool(@b.out, false); pass NIL; }
-        drop ask(b, AtspiRequest.GrabFocus, s, 0i64, 0i64);
+        if (!(raw has_state(b.nodes[s].d.states, AtspiState.Focusable))) { drop put_bool(o, false); pass NIL; }
+        drop ask(b, o, AtspiRequest.GrabFocus, s, 0i64, 0i64);
         pass NIL;
     }
-    if (raw is_text(member, "ScrollTo")) { drop ask(b, AtspiRequest.ScrollTo, s, (raw get_uint32(m, @r)) => int64, -1i64); pass NIL; }
-    drop put_bool(@b.out, false);           // the application moves its things itself: SetExtents, SetPosition, SetSize, ScrollToPoint
+    if (raw is_text(member, "ScrollTo")) { drop ask(b, o, AtspiRequest.ScrollTo, s, (raw get_uint32(m, @r)) => int64, -1i64); pass NIL; }
+    drop put_bool(o, false);           // the application moves its things itself: SetExtents, SetPosition, SetSize, ScrollToPoint
     pass NIL;
 };
-func:answer_action = NIL(Atspi2Bridge->:b, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
+func:answer_action = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, fixed uint8[]:member, fixed uint8[]:m, ValueReader:reader) never fails {
     ValueReader:r = reader;
     int64:n = b.nodes[s].d.actions.count;
     if (raw is_text(member, "GetActions")) {
-        drop open_array(@b.out, string_bytes("(sss)"));
+        drop open_array(o, string_bytes("(sss)"));
         int64:i = 0i64;
         while (i < n) decreases (n - i) {
-            drop open_struct(@b.out);
-            drop put_text(@b.out, b.nodes[s].d.actions[i].name);
-            drop put_text(@b.out, b.nodes[s].d.actions[i].description);
-            drop put_text(@b.out, b.nodes[s].d.actions[i].key);
-            drop close_struct(@b.out);
+            drop open_struct(o);
+            drop put_text(o, b.nodes[s].d.actions[i].name);
+            drop put_text(o, b.nodes[s].d.actions[i].description);
+            drop put_text(o, b.nodes[s].d.actions[i].key);
+            drop close_struct(o);
             i = i + 1i64;
         }
-        drop close_array(@b.out);
+        drop close_array(o);
         pass NIL;
     }
     int64:k = (raw get_int32(m, @r)) => int64;
     bool:there = ((k >= 0i64) && (k < n));
-    if (raw is_text(member, "DoAction")) { if (there) { drop ask(b, AtspiRequest.DoAction, s, k, 0i64); } else { drop put_bool(@b.out, false); } pass NIL; }
-    if (!there) { drop put_text(@b.out, ""); }
-    else if (raw is_text(member, "GetDescription")) { drop put_text(@b.out, b.nodes[s].d.actions[k].description); }
-    else if (raw is_text(member, "GetKeyBinding")) { drop put_text(@b.out, b.nodes[s].d.actions[k].key); }
-    else { drop put_text(@b.out, b.nodes[s].d.actions[k].name); }
+    if (raw is_text(member, "DoAction")) { if (there) { drop ask(b, o, AtspiRequest.DoAction, s, k, 0i64); } else { drop put_bool(o, false); } pass NIL; }
+    if (!there) { drop put_text(o, ""); }
+    else if (raw is_text(member, "GetDescription")) { drop put_text(o, b.nodes[s].d.actions[k].description); }
+    else if (raw is_text(member, "GetKeyBinding")) { drop put_text(o, b.nodes[s].d.actions[k].key); }
+    else { drop put_text(o, b.nodes[s].d.actions[k].name); }
     pass NIL;
 };
 
@@ -1432,50 +1446,50 @@ func:put_any_number = NIL(FrameEncoder->:e, int64:v) never fails { drop open_var
 func:put_any_count = NIL(FrameEncoder->:e, uint32:v) never fails { drop open_variant(e, string_bytes("u")); drop put_uint32(e, v); drop close_variant(e); pass NIL; };
 func:put_any_double = NIL(FrameEncoder->:e, int64:millionths) never fails { drop open_variant(e, string_bytes("d")); drop put_double(e, raw double_of(millionths)); drop close_variant(e); pass NIL; };
 // The value of a property of something that has this interface, as a variant.
-func:put_property = NIL(Atspi2Bridge->:b, int64:s, int64:face, fixed uint8[]:name) never fails {
-    if (raw is_text(name, "version")) { drop put_any_count(@b.out, 1u32); pass NIL; }
+func:put_property = NIL(Atspi2Bridge->:b, FrameEncoder->:o, int64:s, int64:face, fixed uint8[]:name) never fails {
+    if (raw is_text(name, "version")) { drop put_any_count(o, 1u32); pass NIL; }
     pick (face) {
         (0i64) {
-            if (raw is_text(name, "Name")) { if (s < 0i64) { drop put_any_text(@b.out, string_bytes(b.name)); } else { drop put_any_text(@b.out, string_bytes(b.nodes[s].d.name)); } }
+            if (raw is_text(name, "Name")) { if (s < 0i64) { drop put_any_text(o, string_bytes(b.name)); } else { drop put_any_text(o, string_bytes(b.nodes[s].d.name)); } }
             else if (raw is_text(name, "Parent")) {
-                if (s < 0i64) { drop open_variant(@b.out, string_bytes("(so)")); drop put_home(b); drop close_variant(@b.out); } else { drop put_any_ref(@b.out, b.me, b.nodes[s].d.parent); }
+                if (s < 0i64) { drop open_variant(o, string_bytes("(so)")); drop put_home(b, o); drop close_variant(o); } else { drop put_any_ref(o, b.me, b.nodes[s].d.parent); }
             }
-            else if (raw is_text(name, "ChildCount")) { drop put_any_number(@b.out, is (s < 0i64) : b.windows.count : b.nodes[s].d.children.count); }
-            else if (raw is_text(name, "Locale")) { drop put_any_text(@b.out, string_bytes(b.locale)); }
-            else if (s < 0i64) { drop put_any_text(@b.out, string_bytes("")); }
-            else if (raw is_text(name, "Description")) { drop put_any_text(@b.out, string_bytes(b.nodes[s].d.description)); }
-            else if (raw is_text(name, "AccessibleId")) { drop put_any_text(@b.out, string_bytes(b.nodes[s].d.identifier)); }
-            else { drop put_any_text(@b.out, string_bytes(b.nodes[s].d.help)); }
+            else if (raw is_text(name, "ChildCount")) { drop put_any_number(o, is (s < 0i64) : b.windows.count : b.nodes[s].d.children.count); }
+            else if (raw is_text(name, "Locale")) { drop put_any_text(o, string_bytes(b.locale)); }
+            else if (s < 0i64) { drop put_any_text(o, string_bytes("")); }
+            else if (raw is_text(name, "Description")) { drop put_any_text(o, string_bytes(b.nodes[s].d.description)); }
+            else if (raw is_text(name, "AccessibleId")) { drop put_any_text(o, string_bytes(b.nodes[s].d.identifier)); }
+            else { drop put_any_text(o, string_bytes(b.nodes[s].d.help)); }
         },
         (1i64) {
-            if (raw is_text(name, "ToolkitName")) { drop put_any_text(@b.out, string_bytes(b.toolkit)); }
-            else if ((raw is_text(name, "Version")) || (raw is_text(name, "ToolkitVersion"))) { drop put_any_text(@b.out, string_bytes(b.toolkit_version)); }
-            else if (raw is_text(name, "AtspiVersion")) { drop put_any_text(@b.out, string_bytes("2.1")); }
-            else if (raw is_text(name, "InterfaceVersion")) { drop put_any_count(@b.out, 1u32); }
-            else { drop put_any_number(@b.out, b.id => int64); }
+            if (raw is_text(name, "ToolkitName")) { drop put_any_text(o, string_bytes(b.toolkit)); }
+            else if ((raw is_text(name, "Version")) || (raw is_text(name, "ToolkitVersion"))) { drop put_any_text(o, string_bytes(b.toolkit_version)); }
+            else if (raw is_text(name, "AtspiVersion")) { drop put_any_text(o, string_bytes("2.1")); }
+            else if (raw is_text(name, "InterfaceVersion")) { drop put_any_count(o, 1u32); }
+            else { drop put_any_number(o, b.id => int64); }
         },
-        (3i64) { drop put_any_number(@b.out, b.nodes[s].d.actions.count); },
-        (4i64) { drop put_any_number(@b.out, is (raw is_text(name, "CharacterCount")) : b.nodes[s].places.characters : (raw character_at(b, s, b.nodes[s].d.text.caret))); },
+        (3i64) { drop put_any_number(o, b.nodes[s].d.actions.count); },
+        (4i64) { drop put_any_number(o, is (raw is_text(name, "CharacterCount")) : b.nodes[s].places.characters : (raw character_at(b, s, b.nodes[s].d.text.caret))); },
         (6i64) {
-            if (raw is_text(name, "Text")) { drop put_any_text(@b.out, string_bytes(b.nodes[s].d.value.text)); }
+            if (raw is_text(name, "Text")) { drop put_any_text(o, string_bytes(b.nodes[s].d.value.text)); }
             else {
-                drop put_any_double(@b.out, is (raw is_text(name, "MinimumValue")) : b.nodes[s].d.value.least : (is (raw is_text(name, "MaximumValue")) : b.nodes[s].d.value.most
+                drop put_any_double(o, is (raw is_text(name, "MinimumValue")) : b.nodes[s].d.value.least : (is (raw is_text(name, "MaximumValue")) : b.nodes[s].d.value.most
                                     : (is (raw is_text(name, "MinimumIncrement")) : b.nodes[s].d.value.step : b.nodes[s].d.value.now)));
             }
         },
-        (7i64) { Chosen:x = raw chosen_child(b, s, -1i64); drop put_any_number(@b.out, x.count); },
+        (7i64) { Chosen:x = raw chosen_child(b, s, -1i64); drop put_any_number(o, x.count); },
         (8i64) {
-            if (raw is_text(name, "NRows")) { drop put_any_number(@b.out, b.nodes[s].d.table.rows); }
-            else if (raw is_text(name, "NColumns")) { drop put_any_number(@b.out, b.nodes[s].d.table.columns); }
-            else if ((raw is_text(name, "Caption")) || (raw is_text(name, "Summary"))) { drop put_any_ref(@b.out, b.me, -1i64); }
-            else { List<int64>:l = raw chosen_lines(b, s, raw is_text(name, "NSelectedColumns")); drop put_any_number(@b.out, l.count); }
+            if (raw is_text(name, "NRows")) { drop put_any_number(o, b.nodes[s].d.table.rows); }
+            else if (raw is_text(name, "NColumns")) { drop put_any_number(o, b.nodes[s].d.table.columns); }
+            else if ((raw is_text(name, "Caption")) || (raw is_text(name, "Summary"))) { drop put_any_ref(o, b.me, -1i64); }
+            else { List<int64>:l = raw chosen_lines(b, s, raw is_text(name, "NSelectedColumns")); drop put_any_number(o, l.count); }
         },
         (9i64) {
             AtspiCell:p = b.nodes[s].d.cell;
-            if (raw is_text(name, "ColumnSpan")) { drop put_any_number(@b.out, p.column_span); }
-            else if (raw is_text(name, "RowSpan")) { drop put_any_number(@b.out, p.row_span); }
-            else if (raw is_text(name, "Table")) { int64:t = raw table_of(b, s); drop put_any_ref(@b.out, b.me, is (t < 0i64) : -1i64 : b.nodes[t].d.id); }
-            else { drop open_variant(@b.out, string_bytes("(ii)")); drop open_struct(@b.out); drop put_int32(@b.out, p.row =>! int32); drop put_int32(@b.out, p.column =>! int32); drop close_struct(@b.out); drop close_variant(@b.out); }
+            if (raw is_text(name, "ColumnSpan")) { drop put_any_number(o, p.column_span); }
+            else if (raw is_text(name, "RowSpan")) { drop put_any_number(o, p.row_span); }
+            else if (raw is_text(name, "Table")) { int64:t = raw table_of(b, s); drop put_any_ref(o, b.me, is (t < 0i64) : -1i64 : b.nodes[t].d.id); }
+            else { drop open_variant(o, string_bytes("(ii)")); drop open_struct(o); drop put_int32(o, p.row =>! int32); drop put_int32(o, p.column =>! int32); drop close_struct(o); drop close_variant(o); }
         },
         (*) { }
     }
@@ -1494,7 +1508,7 @@ func:face_of = int64(int64:can, fixed uint8[]:name, uint8:kind, fixed uint8[]:me
     }
     pass -1i64;
 };
-func:answer_properties = NIL(Atspi2Bridge->:b, BusEvent:e, int64:s, int64:can, fixed uint8[]:member, fixed uint8[]:m) never fails {
+func:answer_properties = NIL(Atspi2Bridge->:b, FrameEncoder->:o, BusEvent:e, int64:s, int64:can, fixed uint8[]:member, fixed uint8[]:m) never fails {
     ValueReader:r = e.value;
     fixed uint8[]:face_asked = raw span_of(m, raw get_text(m, @r));
     bool:all = raw is_text(member, "GetAll");
@@ -1503,24 +1517,24 @@ func:answer_properties = NIL(Atspi2Bridge->:b, BusEvent:e, int64:s, int64:can, f
     if (k < 0i64) { drop refuse(b, e.call, "InvalidArgs", "it has no such interface"); pass NIL; }
     string:members = raw face_members(k);
     if (all) {
-        drop open_array(@b.out, string_bytes("{sv}"));
+        drop open_array(o, string_bytes("{sv}"));
         int64:i = 0i64;
         while (true) unbounded {
             Span:p = raw property_at(members, i);
             if (p.len == 0i64) { break; }
-            drop open_pair(@b.out);
-            drop put_string(@b.out, raw span_of(string_bytes(members), p));
-            drop put_property(b, s, k, raw span_of(string_bytes(members), p));
-            drop close_pair(@b.out);
+            drop open_pair(o);
+            drop put_string(o, raw span_of(string_bytes(members), p));
+            drop put_property(b, o, s, k, raw span_of(string_bytes(members), p));
+            drop close_pair(o);
             i = i + 1i64;
         }
-        drop close_array(@b.out);
-        drop reply(b, e.call);
+        drop close_array(o);
+        drop reply(b, o, e.call);
         pass NIL;
     }
     MemberAt:p = raw find_member(members, PROPERTY, name);
     if (!p.there) { drop refuse(b, e.call, "UnknownProperty", "the interface has no such property"); pass NIL; }
-    if (raw is_text(member, "Get")) { drop put_property(b, s, k, name); drop reply(b, e.call); pass NIL; }
+    if (raw is_text(member, "Get")) { drop put_property(b, o, s, k, name); drop reply(b, o, e.call); pass NIL; }
     // Two can be set: the number that the registry gives the application, and a value
     if (!(raw is_text(raw span_of(string_bytes(members), p.returns), "readwrite"))) { drop refuse(b, e.call, "PropertyReadOnly", "the property can only be read"); pass NIL; }
     fixed uint8[]:type = raw span_of(m, raw get_signature(m, @r));
@@ -1531,18 +1545,19 @@ func:answer_properties = NIL(Atspi2Bridge->:b, BusEvent:e, int64:s, int64:can, f
         if (v == NOT_A_NUMBER) { drop refuse(b, e.call, "InvalidArgs", "that is no number"); pass NIL; }
         drop keep(b, AtspiNews.Asked, AtspiRequest.SetValue, b.nodes[s].d.id, v, 0i64);
     }
-    drop reply(b, e.call);
+    drop reply(b, o, e.call);
     pass NIL;
 };
-func:answer_items = NIL(Atspi2Bridge->:b) never fails {
-    drop open_array(@b.out, string_bytes("((so)(so)(so)iiassusau)"));
-    drop put_item(b, -1i64, 0i64, -1i64);
+func:answer_items = NIL(Atspi2Bridge->:b, FrameEncoder->:o) never fails {
+    drop reserve_frame(o, 512i64 + (384i64 * b.nodes.count));
+    drop open_array(o, string_bytes("((so)(so)(so)iiassusau)"));
+    drop put_item(b, o, -1i64, 0i64, -1i64);
     // From the windows down, so that whoever is a parent comes first
     List<int64>:row = raw list_init::<int64>(b.nodes.count);
     int64:i = 0i64;
     while (i < b.windows.count) decreases (b.windows.count - i) {
         int64:s = raw find(b, b.windows[i]);
-        if (s >= 0i64) { drop put_item(b, s, 0i64, i); drop list_push(@row, s); }
+        if (s >= 0i64) { drop put_item(b, o, s, 0i64, i); drop list_push(@row, s); }
         i = i + 1i64;
     }
     i = 0i64;
@@ -1551,15 +1566,15 @@ func:answer_items = NIL(Atspi2Bridge->:b) never fails {
         int64:k = 0i64;
         while (k < b.nodes[s].d.children.count) decreases (b.nodes[s].d.children.count - k) {
             int64:c = raw find(b, b.nodes[s].d.children[k]);
-            if (c >= 0i64) { if (b.nodes[c].d.parent == b.nodes[s].d.id) { drop put_item(b, c, b.nodes[s].d.id, k); drop list_push(@row, c); } }
+            if (c >= 0i64) { if (b.nodes[c].d.parent == b.nodes[s].d.id) { drop put_item(b, o, c, b.nodes[s].d.id, k); drop list_push(@row, c); } }
             k = k + 1i64;
         }
         i = i + 1i64;
     }
-    drop close_array(@b.out);
+    drop close_array(o);
     pass NIL;
 };
-func:answer_look = NIL(Atspi2Bridge->:b, InboundCallId:call, fixed uint8[]:path, int64:can) never fails {
+func:answer_look = NIL(Atspi2Bridge->:b, FrameEncoder->:o, InboundCallId:call, fixed uint8[]:path, int64:can) never fails {
     List<uint8>:x = raw list_init::<uint8>(4096i64);
     drop begin_xml(@x);
     drop xml_interface(@x, "org.freedesktop.DBus.Peer", raw peer_members());
@@ -1570,31 +1585,30 @@ func:answer_look = NIL(Atspi2Bridge->:b, InboundCallId:call, fixed uint8[]:path,
     if (raw is_text(path, "/org/a11y/atspi")) { drop xml_child(@x, string_bytes("accessible")); drop xml_child(@x, string_bytes("cache")); }
     if (raw is_text(path, "/org/a11y/atspi/accessible")) { drop xml_child(@x, string_bytes("root")); }
     drop end_xml(@x);
-    drop put_string(@b.out, x[0i64...x.count]);
-    drop reply(b, call);
+    drop put_string(o, x[0i64...x.count]);
+    drop reply(b, o, call);
     pass NIL;
 };
 
-func:answer = NIL(Atspi2Bridge->:b, BusEvent:e) never fails {
+func:answer = NIL(Atspi2Bridge->:b, FrameEncoder->:o, BusEvent:e) never fails {
     string:whole = raw conn_text(@b.bus, Span{ at: 0i64, len: e.m.bytes });          // the message, of our own: answering must not touch what is being read
     fixed uint8[]:m = string_bytes(whole);
     fixed uint8[]:path = raw span_of(m, e.m.path);
     fixed uint8[]:face_asked = raw span_of(m, e.m.interface);
     fixed uint8[]:member = raw span_of(m, e.m.member);
     fixed uint8[]:signature = raw span_of(m, e.m.signature);
-    drop reset_frame(@b.out);
     int64:s = raw node_at(b, path);
     bool:cache = raw is_text(path, CACHE_PATH);
     int64:can = is (cache) : 1i64 << FACE_CACHE : (is (s == -2i64) : 0i64 : (raw can_of(b, s)));
     if ((raw is_text(member, "Introspect")) && ((face_asked.len == 0i64) || (raw is_text(face_asked, "org.freedesktop.DBus.Introspectable")))) {
-        if ((can != 0i64) || (raw is_text(path, "/org/a11y/atspi")) || (raw is_text(path, "/org/a11y/atspi/accessible"))) { drop answer_look(b, e.call, path, can); pass NIL; }
+        if ((can != 0i64) || (raw is_text(path, "/org/a11y/atspi")) || (raw is_text(path, "/org/a11y/atspi/accessible"))) { drop answer_look(b, o, e.call, path, can); pass NIL; }
     }
     if (can == 0i64) { drop refuse(b, e.call, "UnknownObject", "there is no such object, or it is gone"); pass NIL; }
     if (raw is_text(face_asked, PROPERTIES)) {
         MemberAt:known = raw find_member(raw properties_members(), METHOD, member);
         if (!known.there) { drop refuse(b, e.call, "UnknownMethod", "org.freedesktop.DBus.Properties has no such method"); pass NIL; }
         if (!(raw list_has_signature(raw properties_members(), known.accepts, signature))) { drop refuse(b, e.call, "InvalidArgs", "other arguments than org.freedesktop.DBus.Properties has"); pass NIL; }
-        drop answer_properties(b, e, s, can, member, m);
+        drop answer_properties(b, o, e, s, can, member, m);
         pass NIL;
     }
     int64:k = raw face_of(can, face_asked, METHOD, member);
@@ -1604,21 +1618,21 @@ func:answer = NIL(Atspi2Bridge->:b, BusEvent:e) never fails {
     if (!known.there) { drop refuse(b, e.call, "UnknownMethod", "the interface has no such method"); pass NIL; }
     if (!(raw list_has_signature(members, known.accepts, signature))) { drop refuse(b, e.call, "InvalidArgs", "the method takes other arguments"); pass NIL; }
     pick (k) {
-        (0i64) { drop answer_accessible(b, s, member, m, e.value); },
+        (0i64) { drop answer_accessible(b, o, s, member, m, e.value); },
         (1i64) {
-            if (raw is_text(member, "GetLocale")) { drop put_text(@b.out, b.locale); } else { drop refuse(b, e.call, "NotSupported", "there is no bus of its own"); pass NIL; }
+            if (raw is_text(member, "GetLocale")) { drop put_text(o, b.locale); } else { drop refuse(b, e.call, "NotSupported", "there is no bus of its own"); pass NIL; }
         },
-        (2i64) { drop answer_component(b, s, member, m, e.value); },
-        (3i64) { drop answer_action(b, s, member, m, e.value); },
-        (4i64) { drop answer_text(b, s, member, m, e.value); },
-        (5i64) { drop answer_edit(b, s, member, m, e.value); },
-        (7i64) { drop answer_selection(b, s, member, m, e.value); },
-        (8i64) { drop answer_table(b, s, member, m, e.value); },
-        (9i64) { drop answer_cell(b, s, member); },
-        (10i64) { drop answer_items(b); },
+        (2i64) { drop answer_component(b, o, s, member, m, e.value); },
+        (3i64) { drop answer_action(b, o, s, member, m, e.value); },
+        (4i64) { drop answer_text(b, o, s, member, m, e.value); },
+        (5i64) { drop answer_edit(b, o, s, member, m, e.value); },
+        (7i64) { drop answer_selection(b, o, s, member, m, e.value); },
+        (8i64) { drop answer_table(b, o, s, member, m, e.value); },
+        (9i64) { drop answer_cell(b, o, s, member); },
+        (10i64) { drop answer_items(b, o); },
         (*) { }
     }
-    drop reply(b, e.call);
+    drop reply(b, o, e.call);
     pass NIL;
 };
 
@@ -1677,9 +1691,9 @@ func:decide = NIL(Atspi2Bridge->:b, BusConnection->:session) never fails {
             // Good manners
             MessageHead:h = raw call_head(REGISTRY, ROOT_PATH, "org.a11y.atspi.Socket", "Unembed");
             h.flags = FLAG_NO_REPLY;
-            drop reset_frame(@b.out);
-            drop put_ref(@b.out, b.me, 0i64);
-            CallId:c = call_async(@b.bus, @h, @b.out, 0i64) ?| CallId{ id: 0i64 };
+            FrameEncoder:o = raw frame_encoder();
+            drop put_ref(@o, b.me, 0i64);
+            CallId:c = call_async(@b.bus, @h, @o, 0i64) ?| CallId{ id: 0i64 };
             drop conn_flush(@b.bus);
         }
         drop sleep_now(b);
@@ -1749,19 +1763,19 @@ func:settle = NIL(Atspi2Bridge->:b) never fails {
     if ((raw conn_state(@b.bus)) != ConnState.Open) { pass NIL; }
     b.me = raw conn_name(@b.bus);
     MessageHead:h = raw call_head(REGISTRY, ROOT_PATH, "org.a11y.atspi.Socket", "Embed");
-    drop reset_frame(@b.out);
-    drop put_ref(@b.out, b.me, 0i64);
-    b.embed_call = call_async(@b.bus, @h, @b.out, 0i64) ?| CallId{ id: 0i64 };
+    FrameEncoder:o = raw frame_encoder();
+    drop put_ref(@o, b.me, 0i64);
+    b.embed_call = call_async(@b.bus, @h, @o, 0i64) ?| CallId{ id: 0i64 };
     if (b.embed_call.id == 0i64) { drop fail_bus(b); }
     pass NIL;
 };
 func:listen = NIL(Atspi2Bridge->:b) {
-    ObjectRegId:o = relay register_object_handler(@b.bus, "/org/a11y/atspi", true);
+    ObjectRegId:object = relay register_object_handler(@b.bus, "/org/a11y/atspi", true);
     MatchRule:r = raw match_rule(REGISTRY, REGISTRY_PATH, REGISTRY, "");
     MatchId:m = relay add_match_rule(@b.bus, @r);
     MessageHead:h = raw call_head(REGISTRY, REGISTRY_PATH, REGISTRY, "GetRegisteredEvents");
-    drop reset_frame(@b.out);
-    b.events_call = relay call_async(@b.bus, @h, @b.out, 0i64);
+    FrameEncoder:o = raw frame_encoder();
+    b.events_call = relay call_async(@b.bus, @h, @o, 0i64);
     pass NIL;
 };
 func:hear_listener = NIL(Atspi2Bridge->:b, BusEvent:e) never fails {
@@ -1823,14 +1837,14 @@ func:become_active = NIL(Atspi2Bridge->:b, BusEvent:e) never fails {
     if (b.focus != 0i64) { drop say_state(b, b.focus, AtspiState.Focused =>! int64, true); }
     pass NIL;
 };
-func:take_events = NIL(Atspi2Bridge->:b) never fails {
+func:take_events = NIL(Atspi2Bridge->:b, FrameEncoder->:o) never fails {
     bool:more = true;
     while (more) unbounded {
         BusEvent:e = raw conn_next_event(@b.bus);
         pick (e.kind) {
             (BusEventKind.Nothing) { more = false; },
             (BusEventKind.Connected) { Result<NIL>:r = listen(b); if (r.is_error) { drop fail_bus(b); } drop settle(b); },
-            (BusEventKind.MethodCall) { drop answer(b, e); },
+            (BusEventKind.MethodCall) { drop reset_frame(o); drop answer(b, o, e); },
             (BusEventKind.Signal) { drop hear_listener(b, e); },
             (BusEventKind.Reply) {
                 if (e.id == b.embed_call.id) { b.embed_call = CallId{ id: 0i64 }; if (e.good) { drop become_active(b, e); } else { drop fail_bus(b); } }
@@ -1846,13 +1860,14 @@ func:take_events = NIL(Atspi2Bridge->:b) never fails {
 // -1 while there is no such bus. It is another one each time it opens.
 pub func:atspi_descriptor = int32(Atspi2Bridge->:b) never fails { pass (raw conn_descriptor(@b.bus)); };
 pub func:atspi_wanted_events = int32(Atspi2Bridge->:b) never fails { pass (raw conn_wanted_events(@b.bus)); };
-pub func:atspi_on_ready = NIL(Atspi2Bridge->:b, bool:readable, bool:writable, int64:now_ns) never fails {
+// `o` is only room to write answers in, that keeps its size from one time to the next: a large tree makes a long answer.
+pub func:atspi_on_ready = NIL(Atspi2Bridge->:b, FrameEncoder->:o, bool:readable, bool:writable, int64:now_ns) never fails {
     if (now_ns > b.now) { b.now = now_ns; }
     drop conn_on_ready(@b.bus, readable, writable, now_ns);
-    drop take_events(b);
+    drop take_events(b, o);
     drop say_late(b);
     drop conn_flush(@b.bus);
-    drop take_events(b);
+    drop take_events(b, o);
     pass NIL;
 };
 pub func:atspi_next_deadline = int64(Atspi2Bridge->:b) never fails {
@@ -1860,10 +1875,10 @@ pub func:atspi_next_deadline = int64(Atspi2Bridge->:b) never fails {
     if ((b.phase == AtspiPhase.Dormant) && (raw is_wanted(b)) && (b.not_before < t)) { t = b.not_before; }
     pass t;
 };
-pub func:atspi_on_tick = NIL(Atspi2Bridge->:b, BusConnection->:session, int64:now_ns) never fails {
+pub func:atspi_on_tick = NIL(Atspi2Bridge->:b, FrameEncoder->:o, BusConnection->:session, int64:now_ns) never fails {
     if (now_ns > b.now) { b.now = now_ns; }
     drop conn_on_tick(@b.bus, now_ns);
-    drop take_events(b);
+    drop take_events(b, o);
     drop decide(b, session);
     pass NIL;
 };

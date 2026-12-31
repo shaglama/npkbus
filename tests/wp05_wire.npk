@@ -37,7 +37,7 @@ func:run_case = NIL(int64:what, int64[6]:n, fixed uint8[]:b, Out->:o, FrameEncod
                                      interface: is ((n[4i64] & 2i64) != 0i64) : "org.x.Y" : "", member: is ((n[4i64] & 4i64) != 0i64) : "Do" : "", error_name: is ((n[4i64] & 8i64) != 0i64) : "org.x.No" : "",
                                      destination: is ((n[4i64] & 16i64) != 0i64) : ":1.7" : "" };
         bool:good = raw encode_message(whole, @h, body);
-        drop answer(raw yes(good), body.fault =>! int64, is (good) : whole.fds.count : 0i64, 0i64, whole.bytes[0i64...(is (good) : whole.bytes.count : 0i64)]);
+        drop answer(raw yes(good), body.fault =>! int64, is (good) : whole.fds.count : 0i64, 0i64, is (good) : (raw frame_bytes(whole)) : b[0i64...0i64]);
         pass NIL;
     }
     if (what == 3i64) {                             // read a message

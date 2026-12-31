@@ -14,73 +14,37 @@ AT = ":1.3"             # somebody who asks
 REGISTRY = ":1.2"
 
 
-class Stage:
-    """Both buses, with org.a11y.Bus on the one and the registry on the other"""
+class Room(Stage):
+    """Both buses, with org.a11y.Bus on the one and the registry on the other. What it returns is only about assistive technologies"""
 
     def __init__(self, level: str, enabled: bool = True, address: bool = True, **limits):
-        self.session, self.bus = Bus(), Bus()
-        self.session.names = {"org.a11y.Bus": ":1.2"}
+        self.bus = Bus()
         self.bus.names = {"org.a11y.atspi.Registry": REGISTRY}
-        self.enabled, self.reader = enabled, False
-        self.known = address
+        self.enabled, self.reader, self.known = enabled, False, address
         self.events = ["object:", "window:"]
-        self.open = False
-        self.signals: list[dbus.Message] = []
         self.unembedded = 0
-        self.desk = Desk(program, level)
-        self.files = self.desk.files()
-        self.desk.limit(**limits)
-        self.desk.open(self.session.address)
-        self.session.accept()
-        self.shaken = False
-        self.got: list[Asked] = []
+        super().__init__(level, program, {"org.a11y.Bus": ":1.2"}, limits=limits)
+        self.buses.append(self.bus)
 
-    def end(self) -> None:
-        self.desk.say(25)
-        assert self.desk.files() == self.files
-        self.desk.end()
-        self.session.close()
-        self.bus.close()
+    @property
+    def open(self) -> bool:
+        return getattr(self.bus, "there", False)
 
-    @staticmethod
-    def shake(bus: Bus) -> None:
-        """Whatever has come of being let in is answered"""
-        while b"\r\n" in bus.data:
-            line, bus.data = bus.data.split(b"\r\n", 1)
-            if line.lstrip(b"\0").startswith(b"AUTH"):
-                bus.write(b"OK " + bus.GUID.encode() + b"\r\n")
-            elif line == b"NEGOTIATE_UNIX_FD":
-                bus.write(b"AGREE_UNIX_FD\r\n")
-            else:
-                assert line == b"BEGIN", line
-                bus.shaken = True
-                break
+    @open.setter
+    def open(self, there: bool) -> None:
+        self.bus.there = there
 
-    def pump(self, bus: Bus) -> int:
-        """What has come on one of the buses, and how much that was"""
-        bus.receive()
-        n = len(bus.data)
-        if not getattr(bus, "shaken", False):
-            self.shake(bus)
-            if not getattr(bus, "shaken", False):
-                return n
-        for m in bus.pump():
-            self.serve(bus, m)
-        return n
+    def settle(self, after: int = 0) -> list[News]:
+        self.answers = []
+        return [n for n in super().settle(after) if n.news.startswith("A11y")]
 
     def status(self) -> dict:
         return {"IsEnabled": Variant("b", self.enabled), "ScreenReaderEnabled": Variant("b", self.reader)}
 
-    def serve(self, bus: Bus, m: dbus.Message) -> None:
-        if m.type == SIGNAL:
-            self.signals.append(m)
-            return
-        if m.type != CALL:
-            self.answers.append(m)
-            return
+    def serve(self, bus: Bus, m: dbus.Message) -> bool:
         match m.interface, m.member:
-            case "org.freedesktop.DBus.Properties", "GetAll":
-                assert m.destination == "org.a11y.Bus" and m.path == "/org/a11y/bus" and m.body == ["org.a11y.Status"]
+            case "org.freedesktop.DBus.Properties", "GetAll" if m.destination == "org.a11y.Bus":
+                assert m.path == "/org/a11y/bus" and m.body == ["org.a11y.Status"]
                 bus.answer(m, "a{sv}", self.status(), sender=":1.2")
             case "org.a11y.Bus", "GetAddress":
                 if self.known:
@@ -99,31 +63,10 @@ class Stage:
                 else:
                     bus.answer(m, "a(ss)", [(":1.9", e) for e in self.events], sender=REGISTRY)
             case _:
-                raise AssertionError(m)
+                return False
+        return True
 
-    def settle(self, after: int = 0) -> list[Asked]:
-        """Everybody goes on until nothing happens any more"""
-        got, quiet = [], 0
-        self.answers = []
-        self.desk.now += after
-        got += self.desk.tick()
-        while quiet < 2:
-            some = self.desk.step()
-            n = self.pump(self.session)
-            self.bus.listener.setblocking(False)
-            try:
-                self.bus.accept()
-                self.bus.shaken, self.open = False, True
-            except BlockingIOError:
-                pass
-            if self.open:
-                n += self.pump(self.bus)
-            got += some
-            quiet = 0 if some or n else quiet + 1
-        self.got += got
-        return got
-
-    def flip(self, **status: bool) -> list[Asked]:
+    def flip(self, **status: bool) -> list[News]:
         """org.a11y.Status changes"""
         for k, v in status.items():
             setattr(self, k, v)
@@ -183,13 +126,13 @@ def sample() -> dict[int, Node]:
 
 # --- When it is needed, and when it isn't
 def waking(level: str) -> None:
-    s = Stage(level, enabled=False)
+    s = Room(level, enabled=False)
     assert s.settle() == [] and s.desk.state()["phase"] == "Dormant" and s.desk.state()["descriptor"] == -1 and not s.open
     s.desk.publish(list(sample().values()), whole=True)             # nobody asked for it
     assert s.settle() == [] and not s.open and s.desk.state()["deadline"] == NEVER
     s.session.signal(":1.6", "/org/a11y/bus", PROPERTIES, "PropertiesChanged", "sa{sv}as", "org.a11y.Status", {"IsEnabled": Variant("b", True)}, [], to=":1.7")         # by somebody who has no say in it
     assert s.settle() == [] and s.desk.state()["phase"] == "Dormant"
-    assert [g.news for g in s.flip(reader=True)] == ["Activated"] and s.open and s.desk.state()["phase"] == "Connecting"
+    assert [g.news for g in s.flip(reader=True)] == ["A11yActivated"] and s.open and s.desk.state()["phase"] == "Connecting"
     assert not s.signals
     s.desk.publish([sample()[31]])                                  # not the whole tree yet
     s.settle()
@@ -199,39 +142,39 @@ def waking(level: str) -> None:
     assert s.said() == [("1", "Activate", "", 0, 0, "Main"), ("2", "StateChanged", "focused", 1, 0, 0)]             # the window, before what is in it
     assert s.ask(0, PROPERTIES, "Set", "ssv", A + "Application", "Id", Variant("i", 42)) == [] and s.get(0, "Application", "Id") == 42
     before = s.desk.state()["files"]
-    assert [g.news for g in s.flip(reader=False)] == ["Deactivated"] and s.unembedded == 1
+    assert [g.news for g in s.flip(reader=False)] == ["A11yDeactivated"] and s.unembedded == 1
     assert s.desk.state()["phase"] == "Dormant" and s.desk.state()["descriptor"] == -1 and s.desk.state()["files"] == before - 1
     s.open = False
     # Once more, and with somebody at the desktop who insists
-    assert [g.news for g in s.flip(enabled=True)] == ["Activated"]
+    assert [g.news for g in s.flip(enabled=True)] == ["A11yActivated"]
     s.desk.publish(list(sample().values()), whole=True)
     s.settle()
     assert s.desk.state()["phase"] == "Active" and s.ask(0, "Accessible", "GetChildren") == [[ref(1), ref(30)]]
-    assert [g.news for g in s.desk.force(0)] == ["Deactivated"] and s.flip(reader=True) == [] and s.desk.state()["phase"] == "Dormant"
+    assert [g.news for g in s.desk.force(0)] == ["A11yDeactivated"] and s.flip(reader=True) == [] and s.desk.state()["phase"] == "Dormant"
     s.open = False
-    assert [g.news for g in s.desk.force(-1) + s.settle()] == ["Activated"]
+    assert [g.news for g in s.desk.force(-1) + s.settle()] == ["A11yActivated"]
     # The bus goes: later there may be another
     s.settle()
     s.bus.socket.close()
     s.open = False
-    assert [g.news for g in s.settle()] == ["Deactivated"] and s.desk.state()["deadline"] == s.desk.now + 5 * SECOND
+    assert [g.news for g in s.settle()] == ["A11yDeactivated"] and s.desk.state()["deadline"] == s.desk.now + 5 * SECOND
     assert s.settle(4 * SECOND) == [] and not s.open
-    assert [g.news for g in s.settle(SECOND)] == ["Activated"] and s.open
+    assert [g.news for g in s.settle(SECOND)] == ["A11yActivated"] and s.open
     # org.a11y.Bus itself goes
     s.session.give("org.a11y.Bus", "")
-    assert [g.news for g in s.settle()] == ["Deactivated"]
+    assert [g.news for g in s.settle()] == ["A11yDeactivated"]
     s.open = False
     s.session.give("org.a11y.Bus", ":1.2")
     s.settle()
     s.end()
     # Nobody knows where the bus is, though somebody needs it
-    s = Stage(level, address=False)
-    assert [g.news for g in s.settle()] == ["Activated", "Deactivated"] and s.desk.state()["phase"] == "Dormant" and s.settle(SECOND) == []
+    s = Room(level, address=False)
+    assert [g.news for g in s.settle()] == ["A11yActivated", "A11yDeactivated"] and s.desk.state()["phase"] == "Dormant" and s.settle(SECOND) == []
     s.known = True
-    assert [g.news for g in s.settle(4 * SECOND)] == ["Activated"] and s.open
+    assert [g.news for g in s.settle(4 * SECOND)] == ["A11yActivated"] and s.open
     s.end()
     # One that isn't started yet
-    s = Stage(level)
+    s = Room(level)
     s.session.names = {}
     s.settle()
     s.end()
@@ -239,7 +182,7 @@ def waking(level: str) -> None:
 
 # --- Every question
 def answers(level: str) -> int:
-    s = Stage(level)
+    s = Room(level)
     s.settle()
     t = sample()
     s.desk.publish(list(t.values()), whole=True, focus=3, windows=[(1, 2)])
@@ -351,7 +294,7 @@ def answers(level: str) -> int:
 
 # --- What somebody wants done
 def requests(level: str) -> None:
-    s = Stage(level)
+    s = Room(level)
     s.settle()
     t = sample()
     s.desk.publish(list(t.values()), whole=True, focus=3)
@@ -369,7 +312,7 @@ def requests(level: str) -> None:
             (6, "Table", "AddRowSelection", "i", (500,), ("SelectRow", 6, 500, 0, "")), (6, "Table", "RemoveRowSelection", "i", (41,), ("DeselectRow", 6, 41, 0, ""))):
         got = s.ask(id, face, member, signature, *values)
         assert got == ([] if member in ("Set", "CopyText") else [True]), (member, got)
-        assert [("Asked", *want[:4], want[4].encode())] == [(g.news, g.request, g.node, g.a, g.b, g.text) for g in s.now], (member, s.now)
+        assert [("A11yActionInvoked", *want[:4], want[4].encode())] == [(g.news, g.request, g.id, g.a, g.b, g.text) for g in s.now], (member, s.now)
     for id, face, member, signature, values in ((2, "Action", "DoAction", "i", (2,)), (2, "Action", "DoAction", "i", (-1,)), (4, "Component", "GrabFocus", "", ()), (3, "Text", "SetCaretOffset", "i", (n + 1,)), (3, "Text", "AddSelection", "ii", (1, 2)), (3, "Text", "SetSelection", "iii", (1, 0, 2)),
                                                 (3, "Text", "RemoveSelection", "i", (1,)), (5, "Selection", "SelectChild", "i", (3,)), (5, "Selection", "DeselectSelectedChild", "i", (1,)), (6, "Table", "AddRowSelection", "i", (1000,)), (6, "Table", "AddColumnSelection", "i", (0,)),
                                                 (2, "Component", "SetExtents", "iiiiu", (1, 2, 3, 4, 1)), (2, "Component", "ScrollToPoint", "uii", (0, 1, 2)), (3, "Text", "ScrollSubstringToPoint", "iiuii", (0, 1, 1, 2, 3))):
@@ -380,7 +323,7 @@ def requests(level: str) -> None:
 
 # --- What is said, in this order
 def events(level: str) -> None:
-    s = Stage(level)
+    s = Room(level)
     s.settle()
     t = sample()
     s.desk.publish(list(t.values()), whole=True, focus=2, windows=[(1, 2)])
@@ -425,8 +368,8 @@ def events(level: str) -> None:
     assert change(replace(t[5], children=[8, 40, 9, 10]), *new, focus=3) == [item(new[0], 1), item(new[1], 0), child(5, "add", 1, 40)]
     assert change(replace(t[5], children=[9, 40, 10, 8]), focus=3) == [child(5, "remove", 3, 10), child(5, "remove", 2, 9), child(5, "remove", 1, 40), child(5, "remove", 0, 8), child(5, "add", 0, 9), child(5, "add", 1, 40), child(5, "add", 2, 10), child(5, "add", 3, 8)]
     assert change(removed=[40], focus=3) == [(CACHE, "RemoveAccessible", ref(41)), (CACHE, "RemoveAccessible", ref(40)), child(5, "remove", 1, 40)]
-    assert change(replace(t[5], children=[9, 8]), removed=[10], focus=3) == [(CACHE, "RemoveAccessible", ref(10)), child(5, "remove", 2, 10)] or True
-    s.said()
+    got = change(replace(t[5], children=[9, 8]), removed=[10], focus=3)
+    assert got == [(CACHE, "RemoveAccessible", ref(10)), child(5, "remove", 1, 10)], got
     assert change(replace(t[8], states=t[8].states | {"selected"}), replace(t[9], states=t[9].states - {"selected"}), focus=3) == [("8", "StateChanged", "selected", 1, 0, 0), ("9", "StateChanged", "selected", 0, 0, 0), ("5", "SelectionChanged", "", 0, 0, 0)]
     # Somebody moves to another parent
     moved = change(replace(t[22], parent=20), replace(t[20], children=[22, 21]), replace(t[21], children=[]), focus=3)
@@ -462,7 +405,7 @@ def events(level: str) -> None:
         s.settle()
     s.end()
     # A registry that can't say who listens: everything is said
-    s = Stage(level)
+    s = Room(level)
     s.events = None
     s.settle()
     s.desk.publish(list(left.values()), whole=True)
@@ -484,7 +427,7 @@ def random_node(rng: random.Random, id: int, parent: int) -> Node:
 
 def listening(level: str) -> int:
     rng = random.Random(12)
-    s = Stage(level)
+    s = Room(level)
     s.settle()
     truth: dict[int, Node] = {}
     kids = {0: []}
@@ -605,7 +548,7 @@ def listening(level: str) -> int:
 
 # --- Somebody who doesn't read, and texts that are too long
 def slow(level: str) -> None:
-    s = Stage(level, queue_bytes=100000, text_bytes=1000)
+    s = Room(level, queue_bytes=100000, text_bytes=1000)
     s.settle()
     long = "ä€" * 400
     n = Node(1, 0, "frame", "Main", [2, 3], window=1), Node(2, 1, "entry", "", can=TEXT, text=long, caret=700), Node(3, 1, "button", "b")
@@ -625,17 +568,17 @@ def slow(level: str) -> None:
         s.desk.publish([replace(n[2], name=f"name {i}", bounds=(2999, 0, 1, 1))])
     before = s.desk.state()["files"]
     got = s.desk.step()
-    assert [g.news for g in got] == ["Deactivated"] and s.desk.state()["phase"] == "Dormant" and s.desk.state()["files"] == before
+    assert [g.news for g in got] == ["A11yDeactivated"] and s.desk.state()["phase"] == "Dormant" and s.desk.state()["files"] == before
     s.open = False
     s.settle()
-    assert [g.news for g in s.settle(5 * SECOND)] == ["Activated"] and s.open
+    assert [g.news for g in s.settle(5 * SECOND)] == ["A11yActivated"] and s.open
     s.end()
 
 
 # --- Whatever comes from there, the application goes on
 def damage(level: str) -> int:
     rng = random.Random(13)
-    s = Stage(level)
+    s = Room(level)
     s.settle()
     t = sample()
     s.desk.publish(list(t.values()), whole=True, focus=3)

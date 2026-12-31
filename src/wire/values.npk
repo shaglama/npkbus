@@ -56,6 +56,7 @@ pub func:skip_values = NIL(fixed uint8[]:b, ValueReader->:r, Span:signature) nev
     r.at = is (w.fault == WireFault.None) : w.at : r.stop;
     pass NIL;
 };
+pub func:skip_variant = NIL(fixed uint8[]:b, ValueReader->:r) never fails { Span:t = raw get_signature(b, r); drop skip_values(b, r, t); pass NIL; };
 
 // A value in a dictionary of names, a{sv}.
 #[derive(Copy)]

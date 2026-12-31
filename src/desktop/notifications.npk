@@ -1,0 +1,292 @@
+mod:notifications;
+
+// Notifications: through the desktop's portal, and where there is none, or it doesn't know who asks, straight from the desktop's notification server.
+use "../contracts/types_errors.npk".*;
+use "../transport/bus_connection.npk".*;
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+use "./portal_request_core.npk".{PORTAL, PORTAL_PATH};
+
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+fixed string:FACE = "org.freedesktop.portal.Notification";
+fixed string:SERVER = "org.freedesktop.Notifications";
+fixed string:SERVER_PATH = "/org/freedesktop/Notifications";
+
+#[derive(Copy)]
+pub enum:Urgency = { Low; Normal; High; };
+pub struct:NotificationButton = { string:action; string:label; };
+pub struct:Notification = {
+    string:id;                          // the application's own. Another one with the same takes its place
+    string:title; string:body;          // plain text
+    Urgency:urgency;
+    List<NotificationButton>:buttons;
+};
+pub func:notification = Notification(string:id, string:title, string:body) never fails {
+    pass Notification{ id: raw own(id), title: raw own(title), body: raw own(body), urgency: Urgency.Normal, buttons: raw list_init::<NotificationButton>(0i64) };
+};
+
+#[derive(Copy)]
+enum:Way = { Portal; Asking; Server; Nobody; };         // Asking: the server, what it can do
+struct:Shown = { bool:used; Notification:n; CallId:call; uint32:number; bool:waits; };           // `number`: that the server gave it
+pub struct:Notifier = {
+    string:application; string:desktop_entry;
+    Way:way;
+    MatchId:portal_action; MatchId:server_action; MatchId:server_closed; CallId:abilities;
+    bool:markup; bool:buttons;
+    List<Shown>:shown;
+};
+// `application`: its name for people. `desktop_entry`: that of its .desktop file without the ending, or "".
+pub func:notifier = Notifier(string:application, string:desktop_entry) never fails {
+    pass Notifier{ application: raw own(application), desktop_entry: raw own(desktop_entry), way: Way.Portal, portal_action: MatchId{ id: 0i64 }, server_action: MatchId{ id: 0i64 }, server_closed: MatchId{ id: 0i64 }, abilities: CallId{ id: 0i64 },
+                   markup: false, buttons: false, shown: raw list_init::<Shown>(0i64) };
+};
+
+func:find_shown = int64(Notifier->:w, fixed uint8[]:id) never fails {
+    int64:i = 0i64;
+    while (i < w.shown.count) decreases (w.shown.count - i) { if (w.shown[i].used) { if (raw same_bytes(string_bytes(w.shown[i].n.id), id)) { pass i; } } i = i + 1i64; }
+    pass -1i64;
+};
+func:by_portal = CallId(BusConnection->:session, Notification->:n) {
+    MessageHead:h = raw call_head(raw PORTAL(), raw PORTAL_PATH(), FACE, "AddNotification");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, n.id);
+    drop open_array(@b, string_bytes("{sv}"));
+    drop put_text_entry(@b, "title", string_bytes(n.title));
+    drop put_text_entry(@b, "body", string_bytes(n.body));
+    drop put_text_entry(@b, "priority", is (n.urgency == Urgency.Low) : string_bytes("low") : (is (n.urgency == Urgency.High) : string_bytes("urgent") : string_bytes("normal")));
+    drop put_text_entry(@b, "default-action", string_bytes("default"));
+    if (n.buttons.count > 0i64) {
+        drop open_pair(@b);
+        drop put_text(@b, "buttons");
+        drop open_variant(@b, string_bytes("aa{sv}"));
+        drop open_array(@b, string_bytes("a{sv}"));
+        int64:i = 0i64;
+        while (i < n.buttons.count) decreases (n.buttons.count - i) {
+            drop open_array(@b, string_bytes("{sv}"));
+            drop put_text_entry(@b, "label", string_bytes(n.buttons[i].label));
+            drop put_text_entry(@b, "action", string_bytes(n.buttons[i].action));
+            drop close_array(@b);
+            i = i + 1i64;
+        }
+        drop close_array(@b);
+        drop close_variant(@b);
+        drop close_pair(@b);
+    }
+    drop close_array(@b);
+    CallId:c = relay call_async(session, @h, @b, 0i64);
+    pass c;
+};
+// Where a server reads markup, a < is no beginning of any.
+func:put_plain = NIL(FrameEncoder->:e, string:text, bool:markup) never fails {
+    if (!markup) { drop put_text(e, text); pass NIL; }
+    fixed uint8[]:t = string_bytes(text);
+    List<uint8>:o = raw list_init::<uint8>(t.len + 16i64);
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        uint8:c = t[i];
+        fixed uint8[]:said = is (c == 38u8) : string_bytes("&amp;") : (is (c == 60u8) : string_bytes("&lt;") : (is (c == 62u8) : string_bytes("&gt;") : t[i...(i + 1i64)]));
+        int64:k = 0i64;
+        while (k < said.len) decreases (said.len - k) { drop list_push(@o, said[k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    drop put_string(e, o[0i64...o.count]);
+    pass NIL;
+};
+func:by_server = CallId(Notifier->:w, BusConnection->:session, Notification->:n, uint32:instead_of) {
+    MessageHead:h = raw call_head(SERVER, SERVER_PATH, SERVER, "Notify");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, w.application);
+    drop put_uint32(@b, instead_of);
+    drop put_text(@b, "");
+    drop put_text(@b, n.title);
+    drop put_plain(@b, n.body, w.markup);
+    drop open_array(@b, string_bytes("s"));
+    if (w.buttons) {
+        drop put_text(@b, "default");
+        drop put_text(@b, "");
+        int64:i = 0i64;
+        while (i < n.buttons.count) decreases (n.buttons.count - i) { drop put_text(@b, n.buttons[i].action); drop put_text(@b, n.buttons[i].label); i = i + 1i64; }
+    }
+    drop close_array(@b);
+    drop open_array(@b, string_bytes("{sv}"));
+    drop open_pair(@b);
+    drop put_text(@b, "urgency");
+    drop open_variant(@b, string_bytes("y"));
+    drop put_byte(@b, is (n.urgency == Urgency.Low) : 0u8 : (is (n.urgency == Urgency.High) : 2u8 : 1u8));
+    drop close_variant(@b);
+    drop close_pair(@b);
+    if (string_byte_length(w.desktop_entry) > 0i64) { drop put_text_entry(@b, "desktop-entry", string_bytes(w.desktop_entry)); }
+    drop close_array(@b);
+    drop put_int32(@b, -1i32);
+    CallId:c = relay call_async(session, @h, @b, 0i64);
+    pass c;
+};
+// Shows it by the way that is known to work. False when there is none, or no room.
+func:show = bool(Notifier->:w, BusConnection->:session, int64:i) never fails {
+    w.shown[i].waits = (w.way == Way.Asking);
+    if (w.way == Way.Asking) { pass true; }
+    if (w.way == Way.Nobody) { pass false; }
+    CallId:c = CallId{ id: 0i64 };
+    if (w.way == Way.Portal) { c = by_portal(session, @w.shown[i].n) ?| c; }
+    else {
+        Notification:n = raw notification(w.shown[i].n.id, w.shown[i].n.title, w.shown[i].n.body);
+        n.urgency = w.shown[i].n.urgency;
+        int64:k = 0i64;
+        while (k < w.shown[i].n.buttons.count) decreases (w.shown[i].n.buttons.count - k) { drop list_push(@n.buttons, NotificationButton{ action: raw own(w.shown[i].n.buttons[k].action), label: raw own(w.shown[i].n.buttons[k].label) }); k = k + 1i64; }
+        c = by_server(w, session, @n, w.shown[i].number) ?| c;
+    }
+    w.shown[i].call = c;
+    pass (c.id != 0i64);
+};
+func:start_listening = NIL(Notifier->:w, BusConnection->:session) {
+    if (w.portal_action.id == 0i64) { MatchRule:r = raw match_rule(raw PORTAL(), raw PORTAL_PATH(), FACE, "ActionInvoked"); w.portal_action = relay add_match_rule(session, @r); }
+    pass NIL;
+};
+
+// Shows a notification, or changes one that has the same id. Whoever sees it may answer: NotificationActivated.
+pub func:notify = NIL(Notifier->:w, BusConnection->:session, move Notification:n) {
+    if ((raw conn_state(session)) == ConnState.Closed) { fail EBusDisconnected; }
+    if (w.way == Way.Nobody) { fail EBusPortalUnavailable; }
+    relay start_listening(w, session);
+    int64:i = raw find_shown(w, string_bytes(n.id));
+    if (i < 0i64) {
+        i = 0i64;
+        while (i < w.shown.count) decreases (w.shown.count - i) { if (!w.shown[i].used) { break; } i = i + 1i64; }
+        if (i >= w.shown.count) { i = w.shown.count; drop list_push(@w.shown, Shown{ used: false, n: raw notification("", "", ""), call: CallId{ id: 0i64 }, number: 0u32, waits: false }); }
+        w.shown[i].number = 0u32;
+    }
+    w.shown[i].used = true;
+    w.shown[i].n = move(n);
+    if (!(raw show(w, session, i))) { w.shown[i].used = false; fail EBusSendQueueFull; }
+    pass NIL;
+};
+// It isn't true any more.
+pub func:withdraw = NIL(Notifier->:w, BusConnection->:session, string:id) never fails {
+    int64:i = raw find_shown(w, string_bytes(id));
+    if (i < 0i64) { pass NIL; }
+    FrameEncoder:b = raw frame_encoder();
+    if (w.way == Way.Portal) {
+        MessageHead:h = raw call_head(raw PORTAL(), raw PORTAL_PATH(), FACE, "RemoveNotification");
+        h.flags = FLAG_NO_REPLY;
+        drop put_text(@b, id);
+        Result<CallId>:r = call_async(session, @h, @b, 0i64);
+        if (r.is_error) { }
+    }
+    else if (w.shown[i].number != 0u32) {
+        MessageHead:h = raw call_head(SERVER, SERVER_PATH, SERVER, "CloseNotification");
+        h.flags = FLAG_NO_REPLY;
+        drop put_uint32(@b, w.shown[i].number);
+        Result<CallId>:r = call_async(session, @h, @b, 0i64);
+        if (r.is_error) { }
+    }
+    w.shown[i].used = false;
+    pass NIL;
+};
+
+// The portal doesn't do it. What can the server do?
+func:ask_server = NIL(Notifier->:w, BusConnection->:session) {
+    MatchRule:x = raw match_rule(SERVER, SERVER_PATH, SERVER, "ActionInvoked");
+    w.server_action = relay add_match_rule(session, @x);
+    MatchRule:y = raw match_rule(SERVER, SERVER_PATH, SERVER, "NotificationClosed");
+    w.server_closed = relay add_match_rule(session, @y);
+    MessageHead:h = raw call_head(SERVER, SERVER_PATH, SERVER, "GetCapabilities");
+    FrameEncoder:b = raw frame_encoder();
+    w.abilities = relay call_async(session, @h, @b, 0i64);
+    pass NIL;
+};
+func:put_text_news = NIL(DesktopQueue->:q, DesktopNews:news, string:id, fixed uint8[]:action) never fails {
+    DesktopBusEvent:e = raw desktop_event(news);
+    e.text = raw own(id);
+    if (action.len > 0i64) { drop list_push(@e.texts, raw own_bytes(action)); }
+    drop put_event(q, move(e));
+    pass NIL;
+};
+func:give_up_all = NIL(Notifier->:w, DesktopQueue->:q) never fails {
+    w.way = Way.Nobody;
+    int64:i = 0i64;
+    while (i < w.shown.count) decreases (w.shown.count - i) { if (w.shown[i].used) { w.shown[i].used = false; drop put_text_news(q, DesktopNews.NotificationFailed, w.shown[i].n.id, string_bytes("")); } i = i + 1i64; }
+    pass NIL;
+};
+pub func:notifier_on_event = bool(Notifier->:w, BusConnection->:session, DesktopQueue->:q, BusEvent:e) never fails {
+    if (e.kind == BusEventKind.Disconnected) {
+        // On another bus everything begins again
+        CallId:none = CallId{ id: 0i64 };
+        w.way = Way.Portal;
+        w.portal_action = MatchId{ id: 0i64 };
+        w.server_action = MatchId{ id: 0i64 };
+        w.server_closed = MatchId{ id: 0i64 };
+        w.abilities = none;
+        int64:k = 0i64;
+        while (k < w.shown.count) decreases (w.shown.count - k) { w.shown[k].used = false; w.shown[k].call = none; k = k + 1i64; }
+        pass false;
+    }
+    if (e.id == 0i64) { pass false; }
+    string:whole = raw own_bytes(raw conn_bytes(session));
+    fixed uint8[]:m = string_bytes(whole);
+    fixed uint8[]:type = raw span_of(m, e.m.signature);
+    ValueReader:r = e.value;
+    if (e.kind == BusEventKind.Signal) {
+        if (e.id == w.portal_action.id) {
+            if (!(raw begins_with(type, string_bytes("ss")))) { pass true; }
+            fixed uint8[]:id = raw span_of(m, raw get_text(m, @r));
+            int64:i = raw find_shown(w, id);
+            // Another application's, or one of an earlier run of this one, which it may still know
+            string:name = raw own_bytes(id);
+            drop put_text_news(q, DesktopNews.NotificationActivated, name, raw span_of(m, raw get_text(m, @r)));
+            if (i >= 0i64) { w.shown[i].used = false; }
+            pass true;
+        }
+        bool:closed = (e.id == w.server_closed.id);
+        if ((!closed) && (e.id != w.server_action.id)) { pass false; }
+        if (!(raw begins_with(type, string_bytes("u")))) { pass true; }
+        uint32:number = raw get_uint32(m, @r);
+        int64:i = 0i64;
+        while (i < w.shown.count) decreases (w.shown.count - i) {
+            if (w.shown[i].used && (w.shown[i].number == number) && (number != 0u32)) {
+                if (closed) { drop put_text_news(q, DesktopNews.NotificationClosed, w.shown[i].n.id, string_bytes("")); w.shown[i].used = false; }
+                else if (raw is_text(type, "us")) { drop put_text_news(q, DesktopNews.NotificationActivated, w.shown[i].n.id, raw span_of(m, raw get_text(m, @r))); }
+                break;
+            }
+            i = i + 1i64;
+        }
+        pass true;
+    }
+    if ((e.kind != BusEventKind.Reply) && (e.kind != BusEventKind.CallTimedOut) && (e.kind != BusEventKind.CallLost)) { pass false; }
+    bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+    if (e.id == w.abilities.id) {
+        w.abilities = CallId{ id: 0i64 };
+        if (!good) { drop give_up_all(w, q); pass true; }
+        w.way = Way.Server;
+        if (raw is_text(type, "as")) {
+            int64:stop = raw enter_array(m, @r, 115u8);
+            while (r.at < stop) decreases (stop - r.at) {
+                fixed uint8[]:one = raw span_of(m, raw get_text(m, @r));
+                if (raw is_text(one, "body-markup")) { w.markup = true; }
+                if (raw is_text(one, "actions")) { w.buttons = true; }
+            }
+        }
+        int64:i = 0i64;
+        while (i < w.shown.count) decreases (w.shown.count - i) { if (w.shown[i].used && w.shown[i].waits) { if (!(raw show(w, session, i))) { w.shown[i].used = false; drop put_text_news(q, DesktopNews.NotificationFailed, w.shown[i].n.id, string_bytes("")); } } i = i + 1i64; }
+        pass true;
+    }
+    int64:i = 0i64;
+    while (i < w.shown.count) decreases (w.shown.count - i) { if (w.shown[i].call.id == e.id) { break; } i = i + 1i64; }
+    if (i >= w.shown.count) { pass false; }
+    w.shown[i].call = CallId{ id: 0i64 };
+    if (!w.shown[i].used) { pass true; }
+    if (good) { if ((w.way == Way.Server) && (raw is_text(type, "u"))) { w.shown[i].number = raw get_uint32(m, @r); } pass true; }
+    if (w.way == Way.Portal) {
+        w.way = Way.Asking;
+        w.shown[i].waits = true;
+        Result<NIL>:a = ask_server(w, session);
+        if (a.is_error) { drop give_up_all(w, q); }
+        pass true;
+    }
+    if (w.way == Way.Asking) { w.shown[i].waits = true; pass true; }
+    w.shown[i].used = false;
+    drop put_text_news(q, DesktopNews.NotificationFailed, w.shown[i].n.id, string_bytes(""));
+    pass true;
+};

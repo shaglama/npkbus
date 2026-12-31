@@ -1,10 +1,15 @@
 mod:wp12_desktop;
 
-// The desktop services on a session bus, for tests/desktop.py: the first number of what is said tells what to do.
+// The hub with all desktop services, for tests/desktop.py: the first number of what is said tells what to do.
+use "../src/api/graceful_degrade.npk".*;
+use "../src/api/npkbus_facade.npk".*;
 use "../src/contracts/types_errors.npk".*;
-use "../src/desktop/atspi2_bridge.npk".*;
+use "../src/desktop/atspi2_bridge.npk".{AtspiPhase, atspi_phase};
 use "../src/desktop/atspi2_types_cache.npk".*;
-use "../src/transport/bus_connection.npk".*;
+use "../src/desktop/desktop_events.npk".*;
+use "../src/desktop/mpris_inhibit.npk".{MprisPlayer, PlayerState, Playback, Repeat, mpris_player, player_state};
+use "../src/desktop/notifications.npk".{Notification, NotificationButton, Urgency, notification};
+use "../src/desktop/xdg_portals.npk".{Appearance, DialogKind, FileDialogDesc, FileFilter, FilterRule, file_dialog};
 use "./batch.npk".*;
 use "./pieces.npk".*;
 use "./talk.npk".*;
@@ -13,7 +18,7 @@ use "./words.npk".{Out, out_make, put64, put_text};
 func:code_of = int64(Error:e) never fails {
     pick (e) {
         (EBusBadUse) { pass 2i64; }, (EBusAddress) { pass 3i64; }, (EBusAddressTooLong) { pass 4i64; }, (EBusNoBus) { pass 5i64; }, (EBusTooManyPending) { pass 6i64; }, (EBusTooManyRules) { pass 7i64; },
-        (EBusSendQueueFull) { pass 8i64; }, (EBusDisconnected) { pass 9i64; }, (*) { pass 99i64; }
+        (EBusSendQueueFull) { pass 8i64; }, (EBusDisconnected) { pass 9i64; }, (EBusPortalUnavailable) { pass 10i64; }, (*) { pass 99i64; }
     }
 };
 func:tell = NIL(int64:code, int64:value, Out->:o) never fails { drop answer(code, value, 0i64, 0i64, o.bytes[0i64...o.n]); pass NIL; };
@@ -131,69 +136,209 @@ func:update_in = AtspiTreeUpdate(fixed uint8[]:b) never fails {
     pass (move(u));
 };
 
-struct:Desk = { BusConnection:session; Atspi2Bridge:a11y; };
-
-func:put_a11y = NIL(Desk->:d, Out->:o) never fails {
+// Everything that has happened. A descriptor that came is looked at; with `keep` it stays open.
+func:put_events = NIL(DesktopBusHub->:h, Out->:o, bool:keep) never fails {
     bool:more = true;
     while (more) unbounded {
-        AtspiEvent:e = raw atspi_next_event(@d.a11y);
-        more = (e.news != AtspiNews.Nothing);
+        DesktopBusEvent:e = raw hub_poll_events(h);
+        more = (e.news != DesktopNews.Nothing);
         if (more) {
-            drop put64(o, e.news =>! int64);
-            drop put64(o, e.request =>! int64);
-            drop put64(o, e.node);
-            drop put64(o, e.a);
-            drop put64(o, e.b);
+            int64[10]:n = [e.news =>! int64, e.id, e.outcome =>! int64, e.a, e.b, e.c, e.file => int64, e.request =>! int64, e.command =>! int64, 0i64];
+            int64:i = 0i64;
+            while (i < 9i64) decreases (9i64 - i) { drop put64(o, n[i]); i = i + 1i64; }
             drop put_sized(o, string_bytes(e.text));
+            drop put64(o, e.texts.count);
+            i = 0i64;
+            while (i < e.texts.count) decreases (e.texts.count - i) { drop put_sized(o, string_bytes(e.texts[i])); i = i + 1i64; }
+            drop put64(o, e.numbers.count);
+            i = 0i64;
+            while (i < e.numbers.count) decreases (e.numbers.count - i) { drop put64(o, e.numbers[i]); i = i + 1i64; }
+            uint8[64]:b = [];
+            int64:got = is (e.file >= 0i32) : (raw file_start(e.file, b[0i64...64i64])) : 0i64;
+            drop put_sized(o, b[0i64...(is (got > 0i64) : got : 0i64)]);
+            if ((e.file >= 0i32) && (!keep)) { drop shut(e.file => int64); }
         }
     }
     pass NIL;
 };
-func:route = NIL(Desk->:d, int64:now) never fails {
-    bool:more = true;
-    while (more) unbounded {
-        BusEvent:e = raw conn_next_event(@d.session);
-        more = (e.kind != BusEventKind.Nothing);
-        if (more) {
-            if (e.kind == BusEventKind.Connected) { Result<NIL>:r = atspi_start(@d.a11y, @d.session, now); if (r.is_error) { } }
-            bool:taken = raw atspi_on_session_event(@d.a11y, @d.session, e, now);
-        }
+func:dialog_in = FileDialogDesc(fixed uint8[]:b) never fails {
+    In:i = In{ at: 0i64 };
+    int64:kind = raw number_in(b, @i);
+    string:parent = raw text_in(b, @i);
+    string:title = raw text_in(b, @i);
+    FileDialogDesc:d = raw file_dialog(is (kind == 0i64) : DialogKind.Open : (is (kind == 1i64) : DialogKind.Save : DialogKind.Folder), parent, title);
+    d.accept_label = raw text_in(b, @i);
+    d.many = ((raw number_in(b, @i)) != 0i64);
+    d.name = raw text_in(b, @i);
+    d.folder = raw text_in(b, @i);
+    d.file = raw text_in(b, @i);
+    d.filter = raw number_in(b, @i);
+    int64:n = raw number_in(b, @i);
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        string:name = raw text_in(b, @i);
+        FileFilter:f = FileFilter{ name: move(name), rules: raw list_init::<FilterRule>(1i64) };
+        int64:k = raw number_in(b, @i);
+        while (k > 0i64) decreases k { k = k - 1i64; bool:type = ((raw number_in(b, @i)) != 0i64); string:pattern = raw text_in(b, @i); drop list_push(@f.rules, FilterRule{ is_type: type, pattern: move(pattern) }); }
+        drop list_push(@d.filters, move(f));
     }
-    pass NIL;
+    pass d;
+};
+func:state_in = PlayerState(fixed uint8[]:b, In->:i) never fails {
+    PlayerState:s = raw player_state();
+    int64:play = raw number_in(b, i);
+    s.playback = is (play == 0i64) : Playback.Stopped : (is (play == 1i64) : Playback.Playing : Playback.Paused);
+    int64:loops = raw number_in(b, i);
+    s.repeat = is (loops == 0i64) : Repeat.None : (is (loops == 1i64) : Repeat.Track : Repeat.Playlist);
+    s.shuffle = ((raw number_in(b, i)) != 0i64);
+    s.fullscreen = ((raw number_in(b, i)) != 0i64);
+    s.rate = raw number_in(b, i);
+    s.least_rate = raw number_in(b, i);
+    s.most_rate = raw number_in(b, i);
+    s.volume = raw number_in(b, i);
+    s.track.path = raw text_in(b, i);
+    s.track.length_us = raw number_in(b, i);
+    s.track.title = raw text_in(b, i);
+    s.track.album = raw text_in(b, i);
+    s.track.url = raw text_in(b, i);
+    s.track.art_url = raw text_in(b, i);
+    int64:n = raw number_in(b, i);
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(@s.track.artists, raw text_in(b, i)); }
+    int64:can = raw number_in(b, i);
+    s.can_next = ((can & 1i64) != 0i64);
+    s.can_previous = ((can & 2i64) != 0i64);
+    s.can_play = ((can & 4i64) != 0i64);
+    s.can_pause = ((can & 8i64) != 0i64);
+    s.can_seek = ((can & 16i64) != 0i64);
+    s.can_control = ((can & 32i64) != 0i64);
+    s.can_raise = ((can & 64i64) != 0i64);
+    s.can_quit = ((can & 128i64) != 0i64);
+    s.can_fullscreen = ((can & 256i64) != 0i64);
+    pass s;
+};
+func:ability = DesktopAbility(int64:k) pure never fails {
+    pick (k) { (0i64) { pass DesktopAbility.SessionBus; }, (1i64) { pass DesktopAbility.SystemBus; }, (2i64) { pass DesktopAbility.Portal; }, (3i64) { pass DesktopAbility.InputMethod; }, (*) { pass DesktopAbility.Logind; } }
 };
 
-func:play = int64(string:address, BusLimits:limits, int64:now, Out->:o) {
-    BusConnection:c = relay conn_open_any(address, limits, now);
-    Desk:d = Desk{ session: move(c), a11y: raw atspi_new("Tested", "npkgui", "0.9", limits) };
-    drop tell(0i64, 0i64, o);
+// What can fail. Its answer is a number.
+func:do_it = int64(DesktopBusHub->:h, Spoken->:s, int64:now) {
+    fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
+    In:i = In{ at: 0i64 };
+    int64:a = s.n[1i64];
+    int64:c = s.n[2i64];
+    pick (s.n[0i64]) {
+        (31i64) { string:x = raw text_in(b, @i); string:y = raw text_in(b, @i); int64:id = relay hub_read_setting(h, x, y); pass id; },
+        (32i64) { FileDialogDesc:d = raw dialog_in(b); int64:id = relay hub_file_dialog(h, @d); pass id; },
+        (33i64) { drop hub_close_dialog(h, a); pass 0i64; },
+        (34i64) { string:x = raw text_in(b, @i); string:y = raw text_in(b, @i); string:z = raw text_in(b, @i); int64:id = relay hub_open_uri(h, x, y, z, a != 0i64); pass id; },
+        (35i64) { string:x = raw text_in(b, @i); string:z = raw text_in(b, @i); int64:id = relay hub_open_file(h, x, a =>! int32, z, (c & 1i64) != 0i64, (c & 2i64) != 0i64); pass id; },
+        (36i64) {
+            string:x = raw text_in(b, @i);
+            string:y = raw text_in(b, @i);
+            string:z = raw text_in(b, @i);
+            Notification:n = raw notification(x, y, z);
+            n.urgency = is (a == 0i64) : Urgency.Low : (is (a == 1i64) : Urgency.Normal : Urgency.High);
+            int64:k = raw number_in(b, @i);
+            while (k > 0i64) decreases k { k = k - 1i64; string:p = raw text_in(b, @i); string:q = raw text_in(b, @i); drop list_push(@n.buttons, NotificationButton{ action: move(p), label: move(q) }); }
+            relay hub_notify(h, move(n));
+            pass 0i64;
+        },
+        (37i64) { string:x = raw text_in(b, @i); drop hub_withdraw(h, x); pass 0i64; },
+        (38i64) { string:x = raw text_in(b, @i); string:y = raw text_in(b, @i); pass (raw hub_inhibit(h, a =>! uint32, x, y)); },
+        (39i64) { drop hub_let_go(h, a); pass 0i64; },
+        (40i64) {
+            string:x = raw text_in(b, @i);
+            string:y = raw text_in(b, @i);
+            string:z = raw text_in(b, @i);
+            string:p = raw text_in(b, @i);
+            string:q = raw text_in(b, @i);
+            relay hub_start_player(h, raw mpris_player(x, a, y, z, p, q));
+            pass 0i64;
+        },
+        (41i64) { relay hub_update_player(h, raw state_in(b, @i), a, c != 0i64, now); pass 0i64; },
+        (42i64) { drop hub_stop_player(h); pass 0i64; },
+        (50i64) { relay hub_logind_open(h); pass 0i64; },
+        (51i64) { relay hub_logind_take_control(h, a != 0i64); pass 0i64; },
+        (52i64) { relay hub_logind_take_device(h, a =>! uint32, c =>! uint32); pass 0i64; },
+        (53i64) { relay hub_logind_ack_pause(h, a =>! uint32, c =>! uint32); pass 0i64; },
+        (54i64) { relay hub_logind_release_device(h, a =>! uint32, c =>! uint32); pass 0i64; },
+        (55i64) { relay hub_logind_switch_to(h, a =>! uint32); pass 0i64; },
+        (56i64) { drop hub_logind_close(h); pass 0i64; },
+        (60i64) { pass (raw hub_ime_key(h, a =>! uint32, c =>! uint32, s.n[3i64] =>! uint32, s.n[4i64] != 0i64, s.n[5i64] =>! uint32, now)); },
+        (61i64) { relay hub_ime_focus(h, a != 0i64); pass 0i64; },
+        (62i64) { relay hub_ime_reset(h); pass 0i64; },
+        (63i64) { relay hub_ime_cursor(h, a =>! int32, c =>! int32, s.n[3i64] =>! int32, s.n[4i64] =>! int32); pass 0i64; },
+        (64i64) { string:x = raw text_in(b, @i); relay hub_ime_surrounding(h, x, a =>! uint32, c =>! uint32); pass 0i64; },
+        (70i64) { pass ((raw hub_can(h, raw ability(a))) =>! int64); },
+        (71i64) { relay hub_reopen(h, a, now); pass 0i64; },
+        (20i64) { pass (raw memory_file(b)); },
+        (26i64) { drop shut(a); pass 0i64; },
+        (*) { fail EBusBadUse; }
+    }
+};
+
+// The time that something takes is the number of its answer.
+func:clock = int64() never fails { int64[2]:t = []; Result<int64>:r = sys(228i64, 1i64, t[0i64...2i64].ptr); if (r.is_error) { pass 0i64; } pass (t[0i64] * 1000000000i64) + t[1i64]; };
+
+// One hub, until it is closed. False when nothing more is said.
+func:play = bool(DesktopBusHub->:h, Out->:o) never fails {
+    bool:keep = false;
+    int64:now = h.now;
     while (true) unbounded {
         Spoken:s = raw next_spoken();
-        if (!s.there) { drop conn_close(@d.session); pass 0i64; }
+        if (!s.there) { drop hub_close(h); pass false; }
         o.n = 0i64;
         int64:a = s.n[1i64];
-        int64:v = 0i64;
         pick (s.n[0i64]) {
+            (2i64) { keep = (a != 0i64); drop tell(0i64, 0i64, o); },
             (3i64) {                    // everything is ready
-                drop conn_on_ready(@d.session, true, true, a);
-                drop route(@d, a);
-                drop conn_flush(@d.session);
-                if ((raw atspi_descriptor(@d.a11y)) >= 0i32) { drop atspi_on_ready(@d.a11y, true, true, a); }
-                drop put_a11y(@d, o);
+                now = a;
+                int64:before = raw clock();
+                int64:k = 0i64;
+                while (k < HUB_DESCRIPTORS) decreases (HUB_DESCRIPTORS - k) { HubDescriptor:d = raw hub_descriptor(h, k); drop hub_dispatch_ready(h, d.file, true, (d.events & 4i32) != 0i32, now); k = k + 1i64; }
+                int64:took = (raw clock()) - before;
+                drop put_events(h, o, keep);
+                drop tell(0i64, took, o);
             },
-            (4i64) { drop conn_on_tick(@d.session, a); drop route(@d, a); drop atspi_on_tick(@d.a11y, @d.session, a); drop put_a11y(@d, o); },
-            (5i64) { drop atspi_force(@d.a11y, @d.session, a); drop put_a11y(@d, o); },
-            (6i64) { drop atspi_publish_tree_update(@d.a11y, raw update_in(s.bytes[0i64...s.bytes.len]), a); },
+            (4i64) { now = a; drop hub_on_tick(h, a); drop put_events(h, o, keep); drop tell(0i64, 0i64, o); },
+            (5i64) { drop hub_force_a11y(h, a); drop put_events(h, o, keep); drop tell(0i64, 0i64, o); },
+            (6i64) {
+                AtspiTreeUpdate:u = raw update_in(s.bytes[0i64...s.bytes.len]);
+                int64:before = raw clock();
+                drop hub_publish_tree(h, move(u), a);
+                drop tell(0i64, (raw clock()) - before, o);
+            },
             (7i64) {
-                int64[6]:x = [(raw atspi_phase(@d.a11y)) =>! int64, (raw atspi_descriptor(@d.a11y)) => int64, (raw atspi_wanted_events(@d.a11y)) => int64, raw atspi_next_deadline(@d.a11y), (raw conn_wanted_events(@d.session)) => int64, raw open_files()];
+                int64[9]:x = [(raw atspi_phase(@h.a11y)) =>! int64, (raw hub_descriptor(h, 2i64)).file => int64, (raw hub_descriptor(h, 2i64)).events => int64, raw hub_next_deadline_ns(h), (raw hub_descriptor(h, 0i64)).file => int64,
+                              (raw hub_descriptor(h, 0i64)).events => int64, (raw hub_descriptor(h, 1i64)).file => int64, (raw hub_descriptor(h, 1i64)).events => int64, raw open_files()];
                 int64:i = 0i64;
-                while (i < 6i64) decreases (6i64 - i) { drop put64(o, x[i]); i = i + 1i64; }
+                while (i < 9i64) decreases (9i64 - i) { drop put64(o, x[i]); i = i + 1i64; }
+                drop tell(0i64, 0i64, o);
             },
-            (25i64) { drop atspi_stop(@d.a11y, @d.session); drop conn_flush(@d.session); drop conn_close(@d.session); drop tell(0i64, 0i64, o); pass 1i64; },
-            (*) { v = -1i64; }
+            (25i64) { drop hub_close(h); drop put_events(h, o, false); drop tell(0i64, 0i64, o); pass true; },
+            (30i64) {
+                Appearance:l = raw hub_appearance(h);
+                int64[7]:x = [l.scheme =>! int64, is (l.has_accent) : 1i64 : 0i64, l.red, l.green, l.blue, is (l.high_contrast) : 1i64 : 0i64, is (l.reduced_motion) : 1i64 : 0i64];
+                int64:i = 0i64;
+                while (i < 7i64) decreases (7i64 - i) { drop put64(o, x[i]); i = i + 1i64; }
+                drop tell(0i64, 0i64, o);
+            },
+            (*) {
+                Result<int64>:r = do_it(h, @s, now);
+                int64:code = 0i64;
+                if (r.is_error) { code = raw code_of(r.err); }
+                drop tell(code, r ?| 0i64, o);
+            }
         }
-        drop tell(0i64, v, o);
     }
-    pass 0i64;
+    pass false;
+};
+
+func:with_hub = bool(DesktopAppDesc->:app, BusLimits:limits, int64:now, Out->:o) never fails {
+    DesktopBusHub:h = raw hub_open(app, limits, now);
+    drop put_events(@h, o, false);
+    drop tell(0i64, 0i64, o);
+    pass (raw play(@h, o));
 };
 
 func:change = NIL(BusLimits->:l, int64:which, int64:v) never fails { pick (which) { (3i64) { l.max_send_queue_bytes = v; }, (9i64) { l.handshake_ns = v; }, (11i64) { l.max_text_bytes = v; }, (*) { } } pass NIL; };
@@ -207,9 +352,16 @@ func:main = int32(cstring[]:argv) {
         if (s.n[0i64] == 0i64) { drop change(@limits, s.n[1i64], s.n[2i64]); drop tell(0i64, 0i64, @o); continue; }
         if (s.n[0i64] == 21i64) { drop tell(0i64, raw open_files(), @o); continue; }
         fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
-        Result<int64>:r = play(string_concat(string_from_bytes(b.ptr, b.len), ""), limits, s.n[1i64], @o);
-        if (r.is_error) { drop tell(raw code_of(r.err), 0i64, @o); }
-        else if ((r ?| 0i64) == 0i64) { exit 0i32; }
+        In:i = In{ at: 0i64 };
+        string:name = raw text_in(b, @i);
+        string:entry = raw text_in(b, @i);
+        string:toolkit = raw text_in(b, @i);
+        string:version = raw text_in(b, @i);
+        DesktopAppDesc:app = raw desktop_app(name, toolkit, version);
+        app.desktop_entry = move(entry);
+        app.with_system_bus = ((raw number_in(b, @i)) != 0i64);
+        app.with_input_methods = ((raw number_in(b, @i)) != 0i64);
+        if (!(raw with_hub(@app, limits, s.n[1i64], @o))) { exit 0i32; }
     }
     exit 0i32;
 };
@@ -238,6 +390,7 @@ func:failsafe = int32(Error:e) {
         (EBusNoBus) { exit 90i32; },
         (EBusAddress) { exit 90i32; },
         (EBusTooManyPending) { exit 90i32; },
+        (EBusPortalUnavailable) { exit 90i32; },
         (*)                 { exit 99i32; }
     }
     exit 9i32;

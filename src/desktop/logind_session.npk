@@ -1,0 +1,310 @@
+mod:logind_session;
+
+// Screens and keyboards without a desktop and without root: systemd-logind opens them for the session that is in front, and takes them away when another one comes to the front.
+//     logind_open -> SessionReady -> logind_take_control -> ControlTaken -> logind_take_device ... -> VtDevicePaused, VtDeviceResumed -> logind_close
+use "../contracts/types_errors.npk".*;
+use "../transport/address_sasl.npk".{own_variable};
+use "../transport/bus_connection.npk".*;
+use "../transport/scm_socket.npk".{close_file};
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+fixed string:LOGIN = "org.freedesktop.login1";
+fixed string:LOGIN_PATH = "/org/freedesktop/login1";
+fixed string:MANAGER = "org.freedesktop.login1.Manager";
+fixed string:SESSION = "org.freedesktop.login1.Session";
+pub fixed uint32:SCREENS = 226u32;              // major numbers: DRM,
+pub fixed uint32:INPUTS = 13u32;                // and evdev
+
+#[derive(Copy)]
+enum:Step = { Off; ByProcess; Auto; ByName; Describing; Ready; Failed; };
+#[derive(Copy)]
+struct:Device = { bool:used; uint32:major; uint32:minor; CallId:call; int32:file; bool:paused; bool:unwanted; };          // `file`: a DRM descriptor of our own, to know which one works again
+pub struct:LogindSession = {
+    Step:step; CallId:call;
+    string:path; string:id; string:seat; string:seat_path;
+    uint32:terminal; bool:front;
+    MatchId:signals; MatchId:changes; MatchId:gone; MatchId:sleep;
+    bool:control; CallId:control_call; CallId:front_call;
+    List<Device>:devices;
+};
+pub func:logind_session = LogindSession() never fails {
+    pass LogindSession{ step: Step.Off, call: CallId{ id: 0i64 }, path: "", id: "", seat: "", seat_path: "", terminal: 0u32, front: false, signals: MatchId{ id: 0i64 }, changes: MatchId{ id: 0i64 }, gone: MatchId{ id: 0i64 }, sleep: MatchId{ id: 0i64 },
+                        control: false, control_call: CallId{ id: 0i64 }, front_call: CallId{ id: 0i64 }, devices: raw list_init::<Device>(4i64) };
+};
+func:manager = CallId(BusConnection->:system, string:member, FrameEncoder->:b) {
+    MessageHead:h = raw call_head(LOGIN, LOGIN_PATH, MANAGER, member);
+    CallId:c = relay call_async(system, @h, b, 0i64);
+    pass c;
+};
+func:session_call = CallId(LogindSession->:l, BusConnection->:system, string:member, FrameEncoder->:b, bool:answered) {
+    MessageHead:h = raw call_head(LOGIN, l.path, SESSION, member);
+    if (!answered) { h.flags = FLAG_NO_REPLY; }
+    CallId:c = relay call_async(system, @h, b, 0i64);
+    pass c;
+};
+// Looks for the session that this program is in. SessionReady or SessionFailed says what came of it.
+pub func:logind_open = NIL(LogindSession->:l, BusConnection->:system) {
+    if ((l.step != Step.Off) && (l.step != Step.Failed)) { fail EBusBadUse; }
+    FrameEncoder:b = raw frame_encoder();
+    drop put_uint32(@b, 0u32);
+    l.call = relay manager(system, "GetSessionByPID", @b);
+    l.step = Step.ByProcess;
+    pass NIL;
+};
+pub func:logind_is_ready = bool(LogindSession->:l) never fails { pass (l.step == Step.Ready); };
+pub func:logind_has_control = bool(LogindSession->:l) never fails { pass l.control; };
+pub func:logind_in_front = bool(LogindSession->:l) never fails { pass l.front; };
+
+func:fail_session = NIL(LogindSession->:l, DesktopQueue->:q, string:why) never fails {
+    l.step = Step.Failed;
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.SessionFailed);
+    e.text = string_concat(why, "");
+    e.outcome = DesktopOutcome.Unavailable;
+    drop put_event(q, move(e));
+    pass NIL;
+};
+// This wasn't it: a program outside of any session, one started by hand from a service, and the name that the login gave.
+func:try_next = NIL(LogindSession->:l, BusConnection->:system, DesktopQueue->:q) never fails {
+    string:name = is (l.step == Step.ByProcess) : "auto" : (raw own_variable("XDG_SESSION_ID"));
+    if ((l.step == Step.ByName) || (string_byte_length(name) == 0i64)) { drop fail_session(l, q, "this program is in no session of logind's"); pass NIL; }
+    l.step = is (l.step == Step.ByProcess) : Step.Auto : Step.ByName;
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, name);
+    l.call = manager(system, "GetSession", @b) ?| CallId{ id: 0i64 };
+    if (l.call.id == 0i64) { drop fail_session(l, q, "logind can't be asked"); }
+    pass NIL;
+};
+// Listens to it, under its real path: signals don't come from session/auto.
+func:describe = NIL(LogindSession->:l, BusConnection->:system) {
+    MatchRule:r = raw match_rule(LOGIN, l.path, SESSION, "");
+    l.signals = relay add_match_rule(system, @r);
+    MatchRule:p = raw match_rule(LOGIN, l.path, "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    l.changes = relay add_match_rule(system, @p);
+    MatchRule:g = raw match_rule(LOGIN, LOGIN_PATH, MANAGER, "SessionRemoved");
+    l.gone = relay add_match_rule(system, @g);
+    MatchRule:s = raw match_rule(LOGIN, LOGIN_PATH, MANAGER, "PrepareForSleep");
+    l.sleep = relay add_match_rule(system, @s);
+    MessageHead:h = raw call_head(LOGIN, l.path, "org.freedesktop.DBus.Properties", "GetAll");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, SESSION);
+    l.call = relay call_async(system, @h, @b, 0i64);
+    l.step = Step.Describing;
+    pass NIL;
+};
+
+// Brings the session to the front, and asks for its screens and keyboards. Without `force` it fails when another program has them. From then on logind handles switching between terminals.
+pub func:logind_take_control = NIL(LogindSession->:l, BusConnection->:system, bool:force) {
+    if ((l.step != Step.Ready) || l.control || (l.control_call.id != 0i64)) { fail EBusBadUse; }
+    FrameEncoder:nothing = raw frame_encoder();
+    l.front_call = relay session_call(l, system, "Activate", @nothing, true);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_bool(@b, force);
+    l.control_call = relay session_call(l, system, "TakeControl", @b, true);
+    pass NIL;
+};
+func:put_device = NIL(FrameEncoder->:b, uint32:major, uint32:minor) never fails { drop put_uint32(b, major); drop put_uint32(b, minor); pass NIL; };
+func:find_device = int64(LogindSession->:l, uint32:major, uint32:minor) never fails {
+    int64:i = 0i64;
+    while (i < l.devices.count) decreases (l.devices.count - i) { Device:d = l.devices[i]; if (d.used && (d.major == major) && (d.minor == minor)) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+// Asks for a screen (SCREENS, 0 for card0) or an input device (INPUTS, 64 for event0). VtDeviceTaken has its descriptor.
+pub func:logind_take_device = NIL(LogindSession->:l, BusConnection->:system, uint32:major, uint32:minor) {
+    if ((!l.control) || ((raw find_device(l, major, minor)) >= 0i64)) { fail EBusBadUse; }
+    FrameEncoder:b = raw frame_encoder();
+    drop put_device(@b, major, minor);
+    CallId:c = relay session_call(l, system, "TakeDevice", @b, true);
+    Device:d = Device{ used: true, major: major, minor: minor, call: c, file: -1i32, paused: false, unwanted: false };
+    int64:i = 0i64;
+    while (i < l.devices.count) decreases (l.devices.count - i) { if (!l.devices[i].used) { break; } i = i + 1i64; }
+    if (i < l.devices.count) { l.devices[i] = d; } else { drop list_push(@l.devices, d); }
+    pass NIL;
+};
+// The application doesn't use the device any more, as VtDevicePaused asked: the other session may come to the front.
+pub func:logind_ack_pause = NIL(LogindSession->:l, BusConnection->:system, uint32:major, uint32:minor) {
+    int64:i = raw find_device(l, major, minor);
+    if (i < 0i64) { fail EBusBadUse; }
+    if (!l.devices[i].paused) { fail EBusBadUse; }
+    FrameEncoder:b = raw frame_encoder();
+    drop put_device(@b, major, minor);
+    CallId:c = relay session_call(l, system, "PauseDeviceComplete", @b, false);
+    pass NIL;
+};
+// Gives a device back. The application closes its descriptor itself.
+pub func:logind_release_device = NIL(LogindSession->:l, BusConnection->:system, uint32:major, uint32:minor) {
+    int64:i = raw find_device(l, major, minor);
+    if (i < 0i64) { fail EBusBadUse; }
+    if (l.devices[i].call.id != 0i64) { l.devices[i].unwanted = true; pass NIL; }
+    FrameEncoder:b = raw frame_encoder();
+    drop put_device(@b, major, minor);
+    CallId:c = relay session_call(l, system, "ReleaseDevice", @b, false);
+    l.devices[i].used = false;
+    pass NIL;
+};
+// Another terminal, as Ctrl+Alt+F2 does it.
+pub func:logind_switch_to = NIL(LogindSession->:l, BusConnection->:system, uint32:terminal) {
+    if ((l.step != Step.Ready) || (string_byte_length(l.seat_path) == 0i64)) { fail EBusBadUse; }
+    MessageHead:h = raw call_head(LOGIN, l.seat_path, "org.freedesktop.login1.Seat", "SwitchTo");
+    h.flags = FLAG_NO_REPLY;
+    FrameEncoder:b = raw frame_encoder();
+    drop put_uint32(@b, terminal);
+    CallId:c = relay call_async(system, @h, @b, 0i64);
+    pass NIL;
+};
+// Everything goes back, and the terminal is as it was. When a program ends without this, logind does it.
+pub func:logind_close = NIL(LogindSession->:l, BusConnection->:system) never fails {
+    if (l.control && ((raw conn_state(system)) == ConnState.Open)) {
+        int64:i = 0i64;
+        while (i < l.devices.count) decreases (l.devices.count - i) { Device:d = l.devices[i]; if (d.used) { Result<NIL>:r = logind_release_device(l, system, d.major, d.minor); if (r.is_error) { } } i = i + 1i64; }
+        FrameEncoder:nothing = raw frame_encoder();
+        Result<CallId>:c = session_call(l, system, "ReleaseControl", @nothing, false);
+        if (c.is_error) { }
+    }
+    drop remove_match_rule(system, l.signals);
+    drop remove_match_rule(system, l.changes);
+    drop remove_match_rule(system, l.gone);
+    drop remove_match_rule(system, l.sleep);
+    LogindSession:none = raw logind_session();
+    l.step = Step.Off;
+    l.control = false;
+    l.control_call = none.control_call;
+    drop list_clear(@l.devices);
+    pass NIL;
+};
+
+func:tell_device = NIL(DesktopQueue->:q, DesktopNews:news, uint32:major, uint32:minor, int32:file, int64:how) never fails {
+    DesktopBusEvent:e = raw desktop_event(news);
+    e.outcome = DesktopOutcome.Done;
+    e.a = major => int64;
+    e.b = minor => int64;
+    e.c = how;
+    e.file = file;
+    drop put_event(q, move(e));
+    pass NIL;
+};
+func:read_front = NIL(LogindSession->:l, DesktopQueue->:q, fixed uint8[]:m, ValueReader:dict) never fails {
+    bool:front = raw dict_bool(m, dict, "Active", l.front);
+    if ((front != l.front) && (l.step == Step.Ready)) { DesktopBusEvent:e = raw desktop_event(DesktopNews.SessionActive); e.b = is (front) : 1i64 : 0i64; drop put_event(q, move(e)); }
+    l.front = front;
+    pass NIL;
+};
+func:take_signal = NIL(LogindSession->:l, BusConnection->:system, DesktopQueue->:q, BusEvent:e, fixed uint8[]:m) never fails {
+    fixed uint8[]:member = raw span_of(m, e.m.member);
+    fixed uint8[]:type = raw span_of(m, e.m.signature);
+    ValueReader:r = e.value;
+    if ((raw is_text(member, "PauseDevice")) && (raw is_text(type, "uus"))) {
+        uint32:major = raw get_uint32(m, @r);
+        uint32:minor = raw get_uint32(m, @r);
+        fixed uint8[]:how = raw span_of(m, raw get_text(m, @r));
+        int64:i = raw find_device(l, major, minor);
+        if (i < 0i64) { pass NIL; }
+        bool:gone = raw is_text(how, "gone");
+        l.devices[i].paused = true;
+        drop tell_device(q, DesktopNews.VtDevicePaused, major, minor, -1i32, is (gone) : 2i64 : (is (raw is_text(how, "pause")) : 0i64 : 1i64));
+        if (gone) {
+            FrameEncoder:b = raw frame_encoder();
+            drop put_device(@b, major, minor);
+            Result<CallId>:c = session_call(l, system, "ReleaseDevice", @b, false);
+            if (c.is_error) { }
+            l.devices[i].used = false;
+        }
+        pass NIL;
+    }
+    if ((raw is_text(member, "ResumeDevice")) && (raw is_text(type, "uuh"))) {
+        uint32:major = raw get_uint32(m, @r);
+        uint32:minor = raw get_uint32(m, @r);
+        uint32:h = raw get_uint32(m, @r);
+        int64:i = raw find_device(l, major, minor);
+        if (i < 0i64) { pass NIL; }                    // its descriptor is closed with the message
+        l.devices[i].paused = false;
+        // Of a screen it is another descriptor of the same open file, which is the master again. That of the application goes on
+        drop tell_device(q, DesktopNews.VtDeviceResumed, major, minor, is (major == SCREENS) : -1i32 : (raw conn_take_fd(system, h)), 0i64);
+    }
+    pass NIL;
+};
+// An event of the system bus. Whether it was for the session.
+pub func:logind_on_event = bool(LogindSession->:l, BusConnection->:system, DesktopQueue->:q, BusEvent:e) never fails {
+    if (l.step == Step.Off) { pass false; }
+    if (e.kind == BusEventKind.Disconnected) { if (l.step == Step.Ready) { drop put_news(q, DesktopNews.SessionGone, 0i64, DesktopOutcome.PeerGone); } l.step = Step.Failed; l.control = false; drop list_clear(@l.devices); pass false; }
+    if (e.id == 0i64) { pass false; }
+    string:whole = raw own_bytes(raw conn_bytes(system));
+    fixed uint8[]:m = string_bytes(whole);
+    fixed uint8[]:type = raw span_of(m, e.m.signature);
+    ValueReader:r = e.value;
+    if (e.kind == BusEventKind.Signal) {
+        if (e.id == l.signals.id) { drop take_signal(l, system, q, e, m); pass true; }
+        if (e.id == l.changes.id) { if (raw is_text(type, "sa{sv}as")) { Span:face = raw get_text(m, @r); drop read_front(l, q, m, r); } pass true; }
+        if (e.id == l.gone.id) {
+            if (raw is_text(type, "so")) {
+                Span:id = raw get_text(m, @r);
+                if ((raw same_bytes(raw span_of(m, raw get_text(m, @r)), string_bytes(l.path))) && (l.step == Step.Ready)) { drop put_news(q, DesktopNews.SessionGone, 0i64, DesktopOutcome.Ended); l.step = Step.Failed; l.control = false; }
+            }
+            pass true;
+        }
+        if (e.id == l.sleep.id) { if (raw is_text(type, "b")) { DesktopBusEvent:n = raw desktop_event(DesktopNews.SleepComing); n.b = is (raw get_bool(m, @r)) : 1i64 : 0i64; drop put_event(q, move(n)); } pass true; }
+        pass false;
+    }
+    if ((e.kind != BusEventKind.Reply) && (e.kind != BusEventKind.CallTimedOut) && (e.kind != BusEventKind.CallLost)) { pass false; }
+    bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+    if (e.id == l.call.id) {
+        l.call = CallId{ id: 0i64 };
+        if (l.step == Step.Describing) {
+            if ((!good) || (!(raw is_text(type, "a{sv}")))) { drop fail_session(l, q, "logind doesn't describe the session"); pass true; }
+            Found:s = raw find_in_dict(m, r, "Seat");
+            if (raw is_type(m, s, "(so)")) { ValueReader:v = s.value; drop enter_struct(@v); l.seat = raw own_bytes(raw span_of(m, raw get_text(m, @v))); l.seat_path = raw own_bytes(raw span_of(m, raw get_text(m, @v))); }
+            if (string_byte_length(l.seat) == 0i64) { l.seat_path = ""; }
+            Found:t = raw find_in_dict(m, r, "VTNr");
+            if (raw is_type(m, t, "u")) { ValueReader:v = t.value; l.terminal = raw get_uint32(m, @v); }
+            drop read_front(l, q, m, r);
+            l.step = Step.Ready;
+            DesktopBusEvent:n = raw desktop_event(DesktopNews.SessionReady);
+            n.outcome = DesktopOutcome.Done;
+            n.a = l.terminal => int64;
+            n.b = is (l.front) : 1i64 : 0i64;
+            n.text = string_concat(l.seat, "");
+            drop put_event(q, move(n));
+            pass true;
+        }
+        if ((!good) || (!(raw is_text(type, "o")))) { drop try_next(l, system, q); pass true; }
+        l.path = raw own_bytes(raw span_of(m, raw get_text(m, @r)));
+        Result<NIL>:d = describe(l, system);
+        if (d.is_error) { drop fail_session(l, q, "logind can't be asked"); }
+        pass true;
+    }
+    if (e.id == l.front_call.id) { l.front_call = CallId{ id: 0i64 }; pass true; }           // a session without a seat can't come to the front, and may still have control
+    if (e.id == l.control_call.id) {
+        l.control_call = CallId{ id: 0i64 };
+        l.control = good;
+        DesktopBusEvent:n = raw desktop_event(DesktopNews.ControlTaken);
+        n.outcome = is (good) : DesktopOutcome.Done : DesktopOutcome.Refused;
+        if (e.kind == BusEventKind.Reply) { n.text = raw own_bytes(raw span_of(m, e.m.error_name)); }
+        drop put_event(q, move(n));
+        pass true;
+    }
+    int64:i = 0i64;
+    while (i < l.devices.count) decreases (l.devices.count - i) { Device:x = l.devices[i]; if (x.used && (x.call.id == e.id)) { break; } i = i + 1i64; }
+    if (i >= l.devices.count) { pass false; }
+    Device:d = l.devices[i];
+    d.call = CallId{ id: 0i64 };
+    l.devices[i] = d;
+    if (good) { good = raw is_text(type, "hb"); }
+    if (!good) {
+        l.devices[i].used = false;
+        DesktopBusEvent:n = raw desktop_event(DesktopNews.VtDeviceTaken);
+        n.outcome = DesktopOutcome.Refused;
+        n.a = d.major => int64;
+        n.b = d.minor => int64;
+        if (e.kind == BusEventKind.Reply) { n.text = raw own_bytes(raw span_of(m, e.m.error_name)); }
+        drop put_event(q, move(n));
+        pass true;
+    }
+    uint32:h = raw get_uint32(m, @r);
+    bool:inactive = raw get_bool(m, @r);
+    if (d.unwanted) { Result<NIL>:x = logind_release_device(l, system, d.major, d.minor); if (x.is_error) { } pass true; }
+    drop tell_device(q, DesktopNews.VtDeviceTaken, d.major, d.minor, raw conn_take_fd(system, h), is (inactive) : 1i64 : 0i64);
+    pass true;
+};

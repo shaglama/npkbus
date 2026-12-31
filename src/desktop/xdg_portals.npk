@@ -1,0 +1,436 @@
+mod:xdg_portals;
+
+// What an application gets from the desktop's portal: how the desktop looks (dark, its accent color, more contrast, less motion), dialogs for files, and somebody who opens links and files.
+use "../contracts/types_errors.npk".*;
+use "../transport/bus_connection.npk".*;
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/doubles.npk".*;
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+use "./portal_request_core.npk".*;
+
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+fixed string:SETTINGS = "org.freedesktop.portal.Settings";
+fixed string:LOOK = "org.freedesktop.appearance";
+fixed string:CHOOSER = "org.freedesktop.portal.FileChooser";
+fixed string:OPENER = "org.freedesktop.portal.OpenURI";
+
+#[derive(Copy)]
+pub enum:ColorScheme = { NoPreference; Dark; Light; };
+#[derive(Copy)]
+pub struct:Appearance = {
+    ColorScheme:scheme;
+    bool:has_accent; int64:red; int64:green; int64:blue;        // millionths of what sRGB can have
+    bool:high_contrast;
+    bool:reduced_motion;
+};
+pub fixed Appearance:PLAIN_APPEARANCE = Appearance{ scheme: ColorScheme.NoPreference, has_accent: false, red: 0i64, green: 0i64, blue: 0i64, high_contrast: false, reduced_motion: false };
+
+fixed int64:FILES = 1i64;               // kinds of requests
+fixed int64:LINK = 2i64;
+struct:Dialog = { int64:id; List<string>:filters; };
+struct:Reading = { bool:used; CallId:call; string:key; };
+pub struct:PortalClient = {
+    PortalCore:core;
+    bool:started; bool:told_missing;
+    CallId:version_call; uint32:version; CallId:all_call; MatchId:changed;
+    Appearance:look;
+    List<Dialog>:dialogs;
+    List<Reading>:readings;
+};
+pub func:portal_client = PortalClient() never fails {
+    pass PortalClient{ core: raw portal_core(), started: false, told_missing: false, version_call: CallId{ id: 0i64 }, version: 0u32, all_call: CallId{ id: 0i64 }, changed: MatchId{ id: 0i64 }, look: PLAIN_APPEARANCE,
+                       dialogs: raw list_init::<Dialog>(0i64), readings: raw list_init::<Reading>(0i64) };
+};
+
+// When the session bus has let us in.
+pub func:portal_start = NIL(PortalClient->:p, BusConnection->:session) {
+    if (p.started) { fail EBusBadUse; }
+    p.started = true;
+    relay start_core(@p.core, session);
+    MatchRule:r = raw match_rule(raw PORTAL(), raw PORTAL_PATH(), SETTINGS, "SettingChanged");
+    p.changed = relay add_match_rule(session, @r);
+    MessageHead:h = raw call_head(raw PORTAL(), raw PORTAL_PATH(), "org.freedesktop.DBus.Properties", "Get");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, SETTINGS);
+    drop put_text(@b, "version");
+    p.version_call = relay call_async(session, @h, @b, 0i64);
+    MessageHead:g = raw call_head(raw PORTAL(), raw PORTAL_PATH(), SETTINGS, "ReadAll");
+    FrameEncoder:c = raw frame_encoder();
+    drop open_array(@c, string_bytes("s"));
+    drop put_text(@c, LOOK);
+    drop close_array(@c);
+    p.all_call = relay call_async(session, @g, @c, 0i64);
+    pass NIL;
+};
+// How the desktop looks, as far as anybody has said.
+pub func:portal_appearance = Appearance(PortalClient->:p) never fails { pass p.look; };
+
+// --- Values of settings
+
+// A value that may be in more than one variant: some portals pack it twice.
+#[derive(Copy)]
+struct:Inner = { bool:good; Span:type; ValueReader:r; };
+func:inner_value = Inner(fixed uint8[]:m, ValueReader:at) never fails {
+    ValueReader:r = at;
+    int64:deep = 0i64;
+    while (deep < 8i64) decreases (8i64 - deep) {
+        Span:t = raw get_signature(m, @r);
+        if (!(raw is_text(raw span_of(m, t), "v"))) { pass Inner{ good: true, type: t, r: r }; }
+        deep = deep + 1i64;
+    }
+    pass Inner{ good: false, type: NO_SPAN, r: r };
+};
+fixed uint64:ONE_BITS = 4607182418800017408u64;             // 1.0 as a double
+func:in_range = bool(uint64:bits) pure never fails { pass ((bits <= ONE_BITS) || (bits == (1u64 << 63u64))); };
+// One key of org.freedesktop.appearance. Whether anything is different now.
+func:take_look = bool(PortalClient->:p, fixed uint8[]:m, fixed uint8[]:key, ValueReader:value) never fails {
+    Inner:v = raw inner_value(m, value);
+    fixed uint8[]:type = raw span_of(m, v.type);
+    ValueReader:r = v.r;
+    Appearance:was = p.look;
+    if (raw is_text(key, "accent-color")) {
+        p.look.has_accent = false;
+        if (v.good && (raw is_text(type, "(ddd)"))) {
+            drop enter_struct(@r);
+            uint64:x = raw get_uint64(m, @r);
+            uint64:y = raw get_uint64(m, @r);
+            uint64:z = raw get_uint64(m, @r);
+            if ((raw in_range(x)) && (raw in_range(y)) && (raw in_range(z))) { p.look.has_accent = true; p.look.red = raw millionths_of(x); p.look.green = raw millionths_of(y); p.look.blue = raw millionths_of(z); }
+        }
+        if (!p.look.has_accent) { p.look.red = 0i64; p.look.green = 0i64; p.look.blue = 0i64; }
+    }
+    else {
+        uint32:n = 0u32;
+        if (v.good && (raw is_text(type, "u"))) { n = raw get_uint32(m, @r); }
+        if (raw is_text(key, "color-scheme")) { p.look.scheme = is (n == 1u32) : ColorScheme.Dark : (is (n == 2u32) : ColorScheme.Light : ColorScheme.NoPreference); }
+        else if (raw is_text(key, "contrast")) { p.look.high_contrast = (n == 1u32); }
+        else if (raw is_text(key, "reduced-motion")) { p.look.reduced_motion = (n == 1u32); }
+    }
+    pass ((was.scheme != p.look.scheme) || (was.has_accent != p.look.has_accent) || (was.red != p.look.red) || (was.green != p.look.green) || (was.blue != p.look.blue) || (was.high_contrast != p.look.high_contrast)
+          || (was.reduced_motion != p.look.reduced_motion));
+};
+// a{sa{sv}}
+func:take_all = bool(PortalClient->:p, fixed uint8[]:m, ValueReader:at) never fails {
+    ValueReader:r = at;
+    bool:different = false;
+    int64:stop = raw enter_array(m, @r, 123u8);
+    while (r.at < stop) decreases (stop - r.at) {
+        drop enter_struct(@r);
+        bool:ours = raw is_text(raw span_of(m, raw get_text(m, @r)), LOOK);
+        int64:last = raw enter_array(m, @r, 123u8);
+        while (r.at < last) decreases (last - r.at) {
+            drop enter_struct(@r);
+            fixed uint8[]:key = raw span_of(m, raw get_text(m, @r));
+            if (ours) { bool:now_different = raw take_look(p, m, key, r); different = (different || now_different); }
+            drop skip_variant(m, @r);
+        }
+    }
+    pass different;
+};
+func:put_value = NIL(DesktopQueue->:q, int64:id, fixed uint8[]:m, ValueReader:at) never fails {
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.SettingRead);
+    e.id = id;
+    e.outcome = DesktopOutcome.Done;
+    Inner:v = raw inner_value(m, at);
+    ValueReader:r = v.r;
+    fixed uint8[]:type = raw span_of(m, v.type);
+    if (v.good && (type.len == 1i64)) {
+        e.b = type[0i64] => int64;
+        pick (type[0i64]) {
+            (98u8) { e.a = is (raw get_bool(m, @r)) : 1i64 : 0i64; }, (105u8) { e.a = (raw get_int32(m, @r)) => int64; }, (117u8) { e.a = (raw get_uint32(m, @r)) => int64; }, (120u8) { e.a = raw get_int64(m, @r); },
+            (116u8) { e.a = (raw get_uint64(m, @r)) =>! int64; }, (100u8) { e.a = raw millionths_of(raw get_uint64(m, @r)); }, (115u8) { e.text = raw own_bytes(raw span_of(m, raw get_text(m, @r))); }, (*) { e.b = 0i64; }
+        }
+    }
+    drop put_event(q, move(e));
+    pass NIL;
+};
+
+// Any other setting, like text-scaling-factor of org.gnome.desktop.interface. Its number, for SettingRead. What there is depends on the desktop, and an application has to do without.
+pub func:portal_read_setting = int64(PortalClient->:p, BusConnection->:session, string:namespace, string:key) {
+    if (!p.started) { fail EBusPortalUnavailable; }
+    if (p.told_missing && (!p.core.there)) { fail EBusPortalUnavailable; }
+    MessageHead:h = raw call_head(raw PORTAL(), raw PORTAL_PATH(), SETTINGS, is (p.version >= 2u32) : "ReadOne" : "Read");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, namespace);
+    drop put_text(@b, key);
+    CallId:c = relay call_async(session, @h, @b, 0i64);
+    int64:i = 0i64;
+    while (i < p.readings.count) decreases (p.readings.count - i) { if (!p.readings[i].used) { break; } i = i + 1i64; }
+    if (i >= p.readings.count) { i = p.readings.count; drop list_push(@p.readings, Reading{ used: false, call: c, key: "" }); }
+    p.readings[i].used = true;
+    p.readings[i].call = c;
+    p.readings[i].key = raw own(key);
+    pass c.id;
+};
+
+// --- Files
+
+#[derive(Copy)]
+pub enum:DialogKind = { Open; Save; Folder; };
+pub struct:FilterRule = { bool:is_type; string:pattern; };         // *.png, or with `is_type` image/png
+pub struct:FileFilter = { string:name; List<FilterRule>:rules; };
+pub struct:FileDialogDesc = {
+    DialogKind:kind;
+    string:parent;              // the window it belongs to: x11:<number in hexadecimal>, wayland:<handle of xdg-foreign>, or "" when nobody knows. Then it may open behind it
+    string:title;
+    string:accept_label;        // on the button, or "" for the usual
+    bool:many;                  // more than one can be chosen
+    string:name;                // to save as
+    string:folder;              // to begin in: a path. Paths are bytes, and need not be UTF-8
+    string:file;                // that is saved again: a path
+    List<FileFilter>:filters; int64:filter;         // which of them first, or -1
+};
+pub func:file_dialog = FileDialogDesc(DialogKind:kind, string:parent, string:title) never fails {
+    pass FileDialogDesc{ kind: kind, parent: raw own(parent), title: raw own(title), accept_label: "", many: false, name: "", folder: "", file: "", filters: raw list_init::<FileFilter>(0i64), filter: -1i64 };
+};
+func:put_path_entry = NIL(FrameEncoder->:e, string:key, fixed uint8[]:path) never fails {
+    if (path.len == 0i64) { pass NIL; }
+    drop open_pair(e);
+    drop put_text(e, key);
+    drop open_variant(e, string_bytes("ay"));
+    drop open_array(e, string_bytes("y"));
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) { drop put_byte(e, path[i]); i = i + 1i64; }
+    drop put_byte(e, 0u8);
+    drop close_array(e);
+    drop close_variant(e);
+    drop close_pair(e);
+    pass NIL;
+};
+func:put_filter = NIL(FrameEncoder->:e, FileFilter->:f) never fails {
+    drop open_struct(e);
+    drop put_text(e, f.name);
+    drop open_array(e, string_bytes("(us)"));
+    int64:i = 0i64;
+    while (i < f.rules.count) decreases (f.rules.count - i) {
+        drop open_struct(e);
+        drop put_uint32(e, is (f.rules[i].is_type) : 1u32 : 0u32);
+        drop put_text(e, f.rules[i].pattern);
+        drop close_struct(e);
+        i = i + 1i64;
+    }
+    drop close_array(e);
+    drop close_struct(e);
+    pass NIL;
+};
+func:has_nul = bool(string:t) never fails { fixed uint8[]:b = string_bytes(t); int64:i = 0i64; while (i < b.len) decreases (b.len - i) { if (b[i] == 0u8) { pass true; } i = i + 1i64; } pass false; };
+func:is_missing = bool(PortalClient->:p) never fails { pass ((!p.started) || (p.told_missing && (!p.core.there))); };
+
+// Lets somebody choose files. The number of the dialog, for FileDialogCompleted and portal_close.
+pub func:portal_file_dialog = int64(PortalClient->:p, BusConnection->:session, FileDialogDesc->:d) {
+    if (raw is_missing(p)) { fail EBusPortalUnavailable; }
+    if ((raw has_nul(d.folder)) || (raw has_nul(d.file)) || (d.filter >= d.filters.count)) { fail EBusBadUse; }
+    bool:saves = (d.kind == DialogKind.Save);
+    string:token = raw next_token(@p.core);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, d.parent);
+    drop put_text(@b, d.title);
+    drop open_array(@b, string_bytes("{sv}"));
+    drop put_text_entry(@b, "handle_token", string_bytes(token));
+    if (string_byte_length(d.accept_label) > 0i64) { drop put_text_entry(@b, "accept_label", string_bytes(d.accept_label)); }
+    drop put_bool_entry(@b, "modal", string_byte_length(d.parent) > 0i64);
+    if (!saves) { drop put_bool_entry(@b, "multiple", d.many); drop put_bool_entry(@b, "directory", d.kind == DialogKind.Folder); }
+    if (d.filters.count > 0i64) {
+        drop open_pair(@b);
+        drop put_text(@b, "filters");
+        drop open_variant(@b, string_bytes("a(sa(us))"));
+        drop open_array(@b, string_bytes("(sa(us))"));
+        int64:i = 0i64;
+        while (i < d.filters.count) decreases (d.filters.count - i) { drop put_filter(@b, @d.filters[i]); i = i + 1i64; }
+        drop close_array(@b);
+        drop close_variant(@b);
+        drop close_pair(@b);
+        if (d.filter >= 0i64) {
+            drop open_pair(@b);
+            drop put_text(@b, "current_filter");
+            drop open_variant(@b, string_bytes("(sa(us))"));
+            drop put_filter(@b, @d.filters[d.filter]);
+            drop close_variant(@b);
+            drop close_pair(@b);
+        }
+    }
+    if (saves && (string_byte_length(d.name) > 0i64)) { drop put_text_entry(@b, "current_name", string_bytes(d.name)); }
+    drop put_path_entry(@b, "current_folder", string_bytes(d.folder));
+    if (saves) { drop put_path_entry(@b, "current_file", string_bytes(d.file)); }
+    drop close_array(@b);
+    int64:id = relay ask_portal(@p.core, session, CHOOSER, is (saves) : "SaveFile" : "OpenFile", @b, token, FILES);
+    List<string>:names = raw list_init::<string>(d.filters.count);
+    int64:i = 0i64;
+    while (i < d.filters.count) decreases (d.filters.count - i) { drop list_push(@names, raw own(d.filters[i].name)); i = i + 1i64; }
+    drop list_push(@p.dialogs, Dialog{ id: id, filters: move(names) });
+    pass id;
+};
+// The dialog closes, if it is still there. Nothing more comes of it.
+pub func:portal_close = NIL(PortalClient->:p, BusConnection->:session, int64:id) never fails { drop close_request(@p.core, session, id); int64:none = raw filter_named(p, id, string_bytes("")); pass NIL; };
+
+// Which of a dialog's filters has this name. The dialog is forgotten.
+func:filter_named = int64(PortalClient->:p, int64:id, fixed uint8[]:name) never fails {
+    int64:found = -1i64;
+    int64:i = 0i64;
+    while (i < p.dialogs.count) decreases (p.dialogs.count - i) {
+        if (p.dialogs[i].id == id) {
+            int64:k = 0i64;
+            while ((k < p.dialogs[i].filters.count) && (found < 0i64)) decreases (p.dialogs[i].filters.count - k) { if ((name.len > 0i64) && (raw same_bytes(string_bytes(p.dialogs[i].filters[k]), name))) { found = k; } k = k + 1i64; }
+            p.dialogs[i].id = 0i64;
+            p.dialogs[i].filters = raw list_init::<string>(0i64);
+        }
+        i = i + 1i64;
+    }
+    int64:kept = p.dialogs.count;
+    while (kept > 0i64) decreases kept { if (p.dialogs[kept - 1i64].id != 0i64) { break; } kept = kept - 1i64; }
+    drop list_truncate(@p.dialogs, kept);
+    pass found;
+};
+
+func:hex_value = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass (c => int64) - 48i64; }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (c => int64) - 87i64; }
+    if ((c >= 65u8) && (c <= 70u8)) { pass (c => int64) - 55i64; }
+    pass -1i64;
+};
+// The path that a file: URI names, as bytes. Anything else stays as it is: of something that isn't on this computer there is no path.
+pub func:path_of_uri = string(fixed uint8[]:uri) never fails {
+    fixed uint8[]:head = string_bytes("file://");
+    if (!(raw begins_with(uri, head))) { pass (raw own_bytes(uri)); }
+    fixed uint8[]:rest = uri[head.len...uri.len];
+    fixed uint8[]:local = string_bytes("localhost/");
+    int64:i = is (raw begins_with(rest, local)) : local.len - 1i64 : 0i64;
+    if (i >= rest.len) { pass (raw own_bytes(uri)); }
+    if (rest[i] != 47u8) { pass (raw own_bytes(uri)); }
+    List<uint8>:t = raw list_init::<uint8>(rest.len);
+    while (i < rest.len) decreases (rest.len - i) {
+        uint8:c = rest[i];
+        i = i + 1i64;
+        if ((c == 37u8) && (i + 2i64 <= rest.len)) {
+            int64:hi = raw hex_value(rest[i]);
+            int64:lo = raw hex_value(rest[i + 1i64]);
+            if ((hi >= 0i64) && (lo >= 0i64) && ((hi + lo) > 0i64)) { c = ((16i64 * hi) + lo) =>! uint8; i = i + 2i64; }
+        }
+        drop list_push(@t, c);
+    }
+    pass (raw own_bytes(t[0i64...t.count]));
+};
+func:put_files = NIL(PortalClient->:p, DesktopQueue->:q, int64:id, fixed uint8[]:m, ValueReader:results) never fails {
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.FileDialogCompleted);
+    e.id = id;
+    e.outcome = DesktopOutcome.Done;
+    Found:u = raw find_in_dict(m, results, "uris");
+    if (raw is_type(m, u, "as")) {
+        ValueReader:r = u.value;
+        int64:stop = raw enter_array(m, @r, 115u8);
+        while (r.at < stop) decreases (stop - r.at) { drop list_push(@e.texts, raw path_of_uri(raw span_of(m, raw get_text(m, @r)))); }
+    }
+    Found:f = raw find_in_dict(m, results, "current_filter");
+    Span:name = NO_SPAN;
+    if (raw is_type(m, f, "(sa(us))")) { ValueReader:r = f.value; drop enter_struct(@r); name = raw get_text(m, @r); }
+    e.a = raw filter_named(p, id, raw span_of(m, name));
+    if (e.texts.count == 0i64) { e.outcome = DesktopOutcome.Cancelled; }
+    drop put_event(q, move(e));
+    pass NIL;
+};
+
+// --- Links
+
+// Opens a link with whatever is there for it: a browser, a mail program. `activation`: a token of xdg-activation, so that its window may come to the front, or "". Files go through portal_open_file.
+pub func:portal_open_uri = int64(PortalClient->:p, BusConnection->:session, string:parent, string:uri, string:activation, bool:ask_which) {
+    if (raw is_missing(p)) { fail EBusPortalUnavailable; }
+    fixed uint8[]:u = string_bytes(uri);
+    if (u.len < 5i64) { fail EBusBadUse; }
+    // Upper case or not
+    if (((u[0i64] | 32u8) == 102u8) && ((u[1i64] | 32u8) == 105u8) && ((u[2i64] | 32u8) == 108u8) && ((u[3i64] | 32u8) == 101u8) && (u[4i64] == 58u8)) { fail EBusBadUse; }
+    string:token = raw next_token(@p.core);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, parent);
+    drop put_text(@b, uri);
+    drop put_link_options(@b, token, activation);
+    if (ask_which) { drop put_bool_entry(@b, "ask", true); }
+    drop close_array(@b);
+    int64:id = relay ask_portal(@p.core, session, OPENER, "OpenURI", @b, token, LINK);
+    pass id;
+};
+func:put_link_options = NIL(FrameEncoder->:b, string:token, string:activation) never fails {
+    drop open_array(b, string_bytes("{sv}"));
+    drop put_text_entry(b, "handle_token", string_bytes(token));
+    if (string_byte_length(activation) > 0i64) { drop put_text_entry(b, "activation_token", string_bytes(activation)); }
+    pass NIL;
+};
+// Opens a file that is open here with what is there for it, or with `in_folder` shows it where it lies. The descriptor can be closed at once.
+pub func:portal_open_file = int64(PortalClient->:p, BusConnection->:session, string:parent, int32:file, string:activation, bool:in_folder, bool:writable) {
+    if (raw is_missing(p)) { fail EBusPortalUnavailable; }
+    string:token = raw next_token(@p.core);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, parent);
+    drop put_fd(@b, file);
+    drop put_link_options(@b, token, activation);
+    if (writable && (!in_folder)) { drop put_bool_entry(@b, "writable", true); }
+    drop close_array(@b);
+    int64:id = relay ask_portal(@p.core, session, OPENER, is (in_folder) : "OpenDirectory" : "OpenFile", @b, token, LINK);
+    pass id;
+};
+
+// --- Events of the session bus. Whether this one was for the portal's client
+
+func:finish = NIL(PortalClient->:p, BusConnection->:session, DesktopQueue->:q, RequestStep->:s) never fails {
+    if (s.id == 0i64) { pass NIL; }
+    if ((s.kind == FILES) && (s.outcome == DesktopOutcome.Done)) { string:whole = raw own_bytes(raw conn_bytes(session)); drop put_files(p, q, s.id, string_bytes(whole), s.results); pass NIL; }
+    if (s.kind == FILES) { int64:none = raw filter_named(p, s.id, string_bytes("")); DesktopBusEvent:e = raw desktop_event(DesktopNews.FileDialogCompleted); e.id = s.id; e.outcome = s.outcome; e.a = -1i64; drop put_event(q, move(e)); pass NIL; }
+    drop put_news(q, DesktopNews.UriOpened, s.id, s.outcome);
+    pass NIL;
+};
+func:say_missing = NIL(PortalClient->:p, DesktopQueue->:q) never fails { if (!p.told_missing) { p.told_missing = true; drop put_news(q, DesktopNews.PortalUnavailable, 0i64, DesktopOutcome.None); } pass NIL; };
+pub func:portal_on_event = bool(PortalClient->:p, BusConnection->:session, DesktopQueue->:q, BusEvent:e) never fails {
+    if (!p.started) { pass false; }
+    bool:answers = ((e.kind == BusEventKind.Reply) || (e.kind == BusEventKind.CallTimedOut) || (e.kind == BusEventKind.CallLost));
+    if (answers && (e.id != 0i64) && ((e.id == p.version_call.id) || (e.id == p.all_call.id))) {
+        string:whole = raw own_bytes(raw conn_bytes(session));
+        fixed uint8[]:m = string_bytes(whole);
+        fixed uint8[]:type = raw span_of(m, e.m.signature);
+        bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+        if (e.id == p.version_call.id) {
+            p.version_call = CallId{ id: 0i64 };
+            if (good && (raw is_text(type, "v"))) { Inner:v = raw inner_value(m, e.value); ValueReader:r = v.r; if (raw is_text(raw span_of(m, v.type), "u")) { p.version = raw get_uint32(m, @r); } }
+            pass true;
+        }
+        p.all_call = CallId{ id: 0i64 };
+        if (good && (raw is_text(type, "a{sa{sv}}"))) { if (raw take_all(p, m, e.value)) { drop put_news(q, DesktopNews.SystemThemeChanged, 0i64, DesktopOutcome.None); } }
+        // A portal without settings still has dialogs
+        if (!good) { if ((!p.core.there) && (e.kind == BusEventKind.Reply)) { drop say_missing(p, q); } }
+        pass true;
+    }
+    if (answers) {
+        int64:i = 0i64;
+        while (i < p.readings.count) decreases (p.readings.count - i) {
+            if (p.readings[i].used && (p.readings[i].call.id == e.id)) {
+                p.readings[i].used = false;
+                bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+                string:whole = raw own_bytes(raw conn_bytes(session));
+                fixed uint8[]:m = string_bytes(whole);
+                if (good && (raw is_text(raw span_of(m, e.m.signature), "v"))) { drop put_value(q, e.id, m, e.value); }
+                else { drop put_news(q, DesktopNews.SettingRead, e.id, is (e.kind == BusEventKind.Reply) : (raw outcome_of_error(raw span_of(m, e.m.error_name))) : DesktopOutcome.PeerGone); }
+                pass true;
+            }
+            i = i + 1i64;
+        }
+    }
+    if ((e.kind == BusEventKind.Signal) && (e.id == p.changed.id)) {
+        string:whole = raw own_bytes(raw conn_bytes(session));
+        fixed uint8[]:m = string_bytes(whole);
+        if (raw is_text(raw span_of(m, e.m.signature), "ssv")) {
+            ValueReader:r = e.value;
+            bool:ours = raw is_text(raw span_of(m, raw get_text(m, @r)), LOOK);
+            fixed uint8[]:key = raw span_of(m, raw get_text(m, @r));
+            if (ours) { if (raw take_look(p, m, key, r)) { drop put_news(q, DesktopNews.SystemThemeChanged, 0i64, DesktopOutcome.None); } }
+        }
+        pass true;
+    }
+    if (e.kind == BusEventKind.Disconnected) { drop lose_all(@p.core); }
+    RequestStep:s = raw step_requests(@p.core, session, e);
+    if ((!s.mine) && (e.kind != BusEventKind.Disconnected)) { pass false; }
+    drop finish(p, session, q, @s);
+    bool:more = true;
+    while (more) unbounded { RequestStep:l = raw next_lost(@p.core, session); more = (l.id != 0i64); drop finish(p, session, q, @l); }
+    pass s.mine;
+};

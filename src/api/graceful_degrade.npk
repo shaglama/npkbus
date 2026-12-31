@@ -1,0 +1,39 @@
+mod:graceful_degrade;
+
+// What works right now, for an application that wants to do something else where nothing does: in a container, over SSH, on a bare console. Nothing here asks anybody; it is what the hub knows already.
+use "../desktop/ime_bus_clients.npk".{ime_is_ready};
+use "../desktop/logind_session.npk".{logind_is_ready};
+use "../transport/bus_connection.npk".{ConnState, conn_state};
+use "./npkbus_facade.npk".{DesktopBusHub};
+
+#[derive(Copy)]
+pub enum:DesktopAbility = {
+    SessionBus; SystemBus;
+    Portal;                 // dialogs for files, links, settings. Without it the application shows its own
+    InputMethod;            // without one keys are what they are
+    Logind;                 // screens and keyboards come from it. Without it the program needs the rights itself
+};
+#[derive(Copy)]
+pub enum:Chance = {
+    No;                     // and every call fails
+    Unknown;                // whoever could say hasn't said yet. A call may be tried
+    Yes;
+};
+pub func:hub_can = Chance(DesktopBusHub->:h, DesktopAbility:what) never fails {
+    ConnState:session = raw conn_state(@h.session);
+    ConnState:system = raw conn_state(@h.system);
+    pick (what) {
+        (DesktopAbility.SessionBus) { pass (is (session == ConnState.Open) : Chance.Yes : (is (session == ConnState.Closed) : Chance.No : Chance.Unknown)); },
+        (DesktopAbility.SystemBus) { pass (is (system == ConnState.Open) : Chance.Yes : (is (system == ConnState.Closed) : Chance.No : Chance.Unknown)); },
+        (DesktopAbility.Portal) {
+            if (session == ConnState.Closed) { pass Chance.No; }
+            if (h.portal.core.there) { pass Chance.Yes; }
+            pass (is (h.portal.told_missing) : Chance.No : Chance.Unknown);
+        },
+        (DesktopAbility.InputMethod) {
+            if (raw ime_is_ready(@h.ime)) { pass Chance.Yes; }
+            pass (is ((session == ConnState.Closed) || (!h.with_input_methods)) : Chance.No : Chance.Unknown);
+        },
+        (DesktopAbility.Logind) { if (raw logind_is_ready(@h.login)) { pass Chance.Yes; } pass (is (system == ConnState.Closed) : Chance.No : Chance.Unknown); }
+    }
+};

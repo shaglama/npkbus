@@ -1,0 +1,119 @@
+mod:desktop_events;
+
+// What the desktop services have to tell, in the order in which it happened: hub_poll_events gives one after the other. Which fields mean something is behind each kind; the others are 0 and empty.
+use "../contracts/types_errors.npk".*;
+use "./atspi2_types_cache.npk".{AtspiRequest};
+
+#[derive(Copy)]
+pub enum:DesktopNews = {
+    Nothing;
+    // Buses. `a`: 0 that of the session, 1 that of the system
+    BusReady;
+    NoBusAvailable;             // there is none, or it doesn't let us in. Everything that needs it fails from now on
+    BusDisconnected;
+    // Assistive technologies
+    A11yActivated;              // the tree is wanted: hub_publish_tree
+    A11yDeactivated;
+    A11yActionInvoked;          // `request` for node `id`, with `a`, `b` and `text` as AtspiRequest says
+    // The desktop's portal
+    PortalUnavailable;          // there is none: the application has to show its own dialogs
+    SystemThemeChanged;         // hub_appearance says how it looks now
+    FileDialogCompleted;        // `id`, `outcome`; `texts`: the paths, as bytes that may be no UTF-8. `a`: which of the filters was chosen, or -1
+    UriOpened;                  // `id`, `outcome`
+    SettingRead;                // `id`, `outcome`; `b`: the type of the value, as D-Bus has it (b, i, u, x, t, d, s), or 0 for another; `a` is a number (d in millionths) and `text` a text
+    NotificationActivated;      // `text`: which notification, texts[0]: which of its buttons, or "default"
+    NotificationClosed;         // `text`
+    NotificationFailed;         // `text`
+    InhibitReady;               // `id`, `outcome`: whether the computer is really kept from it
+    // A player that is controlled from outside
+    PlayerAsked;                // `command`, with `a` and `text`
+    PlayerNamed;                // `text`: the name on the bus
+    // Screens and keyboards without a desktop
+    SessionReady;               // of logind: `a` the number of its terminal, `b` whether it is in front, `text` its seat
+    SessionFailed;              // `text`: why
+    SessionActive;              // `b`: whether it is in front now
+    SessionGone;
+    ControlTaken;               // `outcome`
+    VtDeviceTaken;              // `a`, `b`: major and minor. `file` is open and belongs to whoever takes this event; `c`: whether it can't be used right now
+    VtDevicePaused;             // `a`, `b`; `c`: 0 stop and say hub_logind_ack_pause, 1 it has been taken away, 2 it is gone for ever
+    VtDeviceResumed;            // `a`, `b`. `file`: a new descriptor instead of the old one, which is closed already, or -1 when the old one works again
+    SleepComing;                // `b`: whether it is, or was
+    // Input methods
+    ImeReady;                   // `text`: which
+    ImeGone;
+    ImeCommit;                  // `text` was typed
+    ImePreedit;                 // `text` is being typed, with the caret at byte `a`, or -1 for none. `numbers`: from, to and format of each part (1 underlined, 2 highlighted)
+    ImeDeleteSurrounding;       // `a` characters from the caret on (less than 0: before it), `b` of them
+    ImeForwardKey;              // the key `a` (a keysym) with modifiers `b`, `c`: whether it was let go
+    ImeKeyVerdict;              // `id`: the ticket. `b`: whether the input method has used the key
+};
+#[derive(Copy)]
+pub enum:DesktopOutcome = {
+    None;
+    Done;
+    Cancelled;                  // by whoever sits there
+    Ended;                      // some other way
+    Unavailable;                // nobody here can do this
+    PeerGone;                   // whoever was to do it has left
+    Refused;                    // they said no
+};
+#[derive(Copy)]
+pub enum:PlayerCommand = {
+    None; Raise; Quit; Play; Pause; PlayPause; Stop; Next; Previous;
+    Seek;                       // `a` microseconds on, or back
+    SetPosition;                // to `a` microseconds, if the track is still `text`
+    OpenUri;                    // `text`
+    SetVolume; SetRate;         // `a` millionths
+    SetLoop;                    // `a`: 0 none, 1 the track, 2 the playlist
+    SetShuffle; SetFullscreen;  // `a`: 0 or 1
+};
+pub struct:DesktopBusEvent = {
+    DesktopNews:news; int64:id; DesktopOutcome:outcome; int64:a; int64:b; int64:c; int32:file; string:text; List<string>:texts; List<int64>:numbers;
+    AtspiRequest:request; PlayerCommand:command;
+};
+pub func:desktop_event = DesktopBusEvent(DesktopNews:news) never fails {
+    pass DesktopBusEvent{ news: news, id: 0i64, outcome: DesktopOutcome.None, a: 0i64, b: 0i64, c: 0i64, file: -1i32, text: "", texts: raw list_init::<string>(0i64), numbers: raw list_init::<int64>(0i64),
+                          request: AtspiRequest.None, command: PlayerCommand.None };
+};
+
+// The same text, byte by byte: for the compiler a string_concat of it would still be a view of where it came from.
+pub func:anew = string(string:t) never fails {
+    fixed uint8[]:b = string_bytes(t);
+    List<uint8>:o = raw list_init::<uint8>(b.len);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(@o, b[i]); i = i + 1i64; }
+    fixed uint8[]:v = o[0i64...o.count];
+    pass string_concat(string_from_bytes(v.ptr, v.len), "");
+};
+// First in, first out.
+pub struct:DesktopQueue = { List<DesktopBusEvent>:all; int64:at; };
+pub func:desktop_queue = DesktopQueue() never fails { pass DesktopQueue{ all: raw list_init::<DesktopBusEvent>(4i64), at: 0i64 }; };
+pub func:put_event = NIL(DesktopQueue->:q, move DesktopBusEvent:e) never fails { drop list_push(@q.all, move(e)); pass NIL; };
+pub func:put_news = NIL(DesktopQueue->:q, DesktopNews:news, int64:id, DesktopOutcome:outcome) never fails {
+    DesktopBusEvent:e = raw desktop_event(news);
+    e.id = id;
+    e.outcome = outcome;
+    drop put_event(q, move(e));
+    pass NIL;
+};
+// The next one, as a copy: nothing can be moved out of the middle of a list.
+pub func:take_event = DesktopBusEvent(DesktopQueue->:q) never fails {
+    int64:i = q.at;
+    if (i >= q.all.count) { drop list_clear(@q.all); q.at = 0i64; pass (raw desktop_event(DesktopNews.Nothing)); }
+    q.at = i + 1i64;
+    DesktopBusEvent:e = raw desktop_event(q.all[i].news);
+    e.id = q.all[i].id;
+    e.outcome = q.all[i].outcome;
+    e.a = q.all[i].a;
+    e.b = q.all[i].b;
+    e.c = q.all[i].c;
+    e.file = q.all[i].file;
+    e.request = q.all[i].request;
+    e.command = q.all[i].command;
+    e.text = raw anew(q.all[i].text);
+    int64:k = 0i64;
+    while (k < q.all[i].texts.count) decreases (q.all[i].texts.count - k) { drop list_push(@e.texts, raw anew(q.all[i].texts[k])); k = k + 1i64; }
+    k = 0i64;
+    while (k < q.all[i].numbers.count) decreases (q.all[i].numbers.count - k) { drop list_push(@e.numbers, q.all[i].numbers[k]); k = k + 1i64; }
+    pass e;
+};

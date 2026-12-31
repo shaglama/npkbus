@@ -1,0 +1,384 @@
+mod:ime_bus_clients;
+
+// Input methods over the session bus, for windows of X11: Fcitx 5 and IBus, whichever is there. On Wayland the compositor has them. A key goes to the input method first, and the application keeps it until
+// the verdict: used, or not. Verdicts come in the order of the keys, whatever the input method does.
+//
+// Names and types of IBus are those that ibus-portal 1.5.34 answers with (tests/vectors/desktop.json); those of Fcitx are from fcitx5's src/frontend/dbusfrontend/dbusfrontend.cpp.
+use "../contracts/types_errors.npk".*;
+use "../transport/address_sasl.npk".{own_variable};
+use "../transport/bus_connection.npk".*;
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+fixed string:FCITX = "org.freedesktop.portal.Fcitx";
+fixed string:FCITX_PATH = "/org/freedesktop/portal/inputmethod";
+fixed string:FCITX_FACE = "org.fcitx.Fcitx.InputMethod1";
+fixed string:FCITX_CONTEXT = "org.fcitx.Fcitx.InputContext1";
+fixed string:IBUS = "org.freedesktop.portal.IBus";
+fixed string:IBUS_PATH = "/org/freedesktop/IBus";
+fixed string:IBUS_FACE = "org.freedesktop.IBus.Portal";
+fixed string:IBUS_CONTEXT = "org.freedesktop.IBus.InputContext";
+
+pub fixed int64:VERDICT_NS = 100000000i64;              // before a key counts as not used
+pub fixed uint32:RELEASED = 1073741824u32;              // in IBus' modifiers: the key was let go
+fixed uint64:FCITX_ABILITIES = 82u64;                   // preedit 2, formatted 16, surrounding text 64
+fixed uint32:IBUS_ABILITIES = 41u32;                    // preedit 1, focus 8, surrounding text 32
+
+#[derive(Copy)]
+enum:Engine = { None; Fcitx; IBus; };
+func:bus_name_of = string(Engine:e) never fails { if (e == Engine.Fcitx) { pass (raw own(FCITX)); } pass (raw own(IBUS)); };
+func:face_of = string(Engine:e) never fails { if (e == Engine.Fcitx) { pass (raw own(FCITX_CONTEXT)); } pass (raw own(IBUS_CONTEXT)); };
+#[derive(Copy)]
+struct:Key = { int64:ticket; CallId:call; int64:until; bool:known; bool:used; };
+pub struct:ImeBusClient = {
+    string:application;
+    bool:started; bool:wanted;                          // `wanted`: ime_create_context was called
+    NameWatchId:fcitx; NameWatchId:ibus; bool:fcitx_there; bool:ibus_there; int64:heard;      // `heard`: of how many of the two something is known
+    bool:likes_ibus; bool:likes_fcitx;                  // XMODIFIERS
+    Engine:engine; CallId:making; string:path; MatchId:signals; bool:ready;
+    bool:focused;
+    List<Key>:keys; int64:first; int64:last_ticket;
+    bool:shown; string:preedit; int64:caret;            // of IBus, that shows and hides it
+};
+pub func:ime_client = ImeBusClient(string:application) never fails {
+    pass ImeBusClient{ application: raw own(application), started: false, wanted: false, fcitx: NameWatchId{ id: 0i64 }, ibus: NameWatchId{ id: 0i64 }, fcitx_there: false, ibus_there: false, heard: 0i64, likes_ibus: false, likes_fcitx: false,
+                       engine: Engine.None, making: CallId{ id: 0i64 }, path: "", signals: MatchId{ id: 0i64 }, ready: false, focused: false, keys: raw list_init::<Key>(8i64), first: 0i64, last_ticket: 0i64, shown: false, preedit: "", caret: -1i64 };
+};
+func:has_part = bool(fixed uint8[]:t, fixed uint8[]:part) never fails {
+    int64:i = 0i64;
+    while (i + part.len <= t.len) decreases (t.len - i) { if (raw same_bytes(t[i...(i + part.len)], part)) { pass true; } i = i + 1i64; }
+    pass false;
+};
+// Looks for an input method, now and whenever one comes. ImeReady says that keys can go to it.
+pub func:ime_create_context = NIL(ImeBusClient->:c, BusConnection->:session) {
+    if (c.started) { fail EBusBadUse; }
+    string:liked = raw own_variable("XMODIFIERS");
+    c.likes_ibus = raw has_part(string_bytes(liked), string_bytes("@im=ibus"));
+    c.likes_fcitx = raw has_part(string_bytes(liked), string_bytes("@im=fcitx"));
+    c.fcitx = relay watch_name(session, FCITX);
+    c.ibus = relay watch_name(session, IBUS);
+    c.started = true;
+    c.wanted = true;
+    pass NIL;
+};
+pub func:ime_is_ready = bool(ImeBusClient->:c) never fails { pass c.ready; };
+
+func:choose = NIL(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q) never fails {
+    if (c.heard < 2i64) { pass NIL; }
+    Engine:best = is (c.fcitx_there && ((!c.likes_ibus) || (!c.ibus_there))) : Engine.Fcitx : (is (c.ibus_there) : Engine.IBus : Engine.None);
+    if (best == c.engine) { pass NIL; }
+    drop leave_engine(c, session, q);
+    c.engine = best;
+    if (best == Engine.None) { pass NIL; }
+    FrameEncoder:b = raw frame_encoder();
+    if (best == Engine.Fcitx) {
+        MessageHead:h = raw call_head(FCITX, FCITX_PATH, FCITX_FACE, "CreateInputContext");
+        drop open_array(@b, string_bytes("(ss)"));
+        drop open_struct(@b);
+        drop put_text(@b, "program");
+        drop put_text(@b, c.application);
+        drop close_struct(@b);
+        drop close_array(@b);
+        c.making = call_async(session, @h, @b, 0i64) ?| CallId{ id: 0i64 };
+    }
+    else {
+        MessageHead:h = raw call_head(IBUS, IBUS_PATH, IBUS_FACE, "CreateInputContext");
+        drop put_text(@b, c.application);
+        c.making = call_async(session, @h, @b, 0i64) ?| CallId{ id: 0i64 };
+    }
+    pass NIL;
+};
+// The input method is gone, or another one is better. Keys that wait for it weren't used.
+func:leave_engine = NIL(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q) never fails {
+    if (c.engine == Engine.None) { pass NIL; }
+    drop forget_call(session, c.making);
+    c.making = CallId{ id: 0i64 };
+    if (c.ready) {
+        drop tell_preedit(c, q, "", -1i64);
+        drop remove_match_rule(session, c.signals);
+        drop put_news(q, DesktopNews.ImeGone, 0i64, DesktopOutcome.None);
+    }
+    int64:i = c.first;
+    while (i < c.keys.count) decreases (c.keys.count - i) { Key:k = c.keys[i]; if (!k.known) { drop forget_call(session, k.call); k.known = true; k.used = false; c.keys[i] = k; } i = i + 1i64; }
+    drop tell_verdicts(c, q);
+    c.ready = false;
+    c.path = "";
+    c.engine = Engine.None;
+    pass NIL;
+};
+
+func:tell_preedit = NIL(ImeBusClient->:c, DesktopQueue->:q, string:text, int64:caret) never fails {
+    if ((string_byte_length(c.preedit) == 0i64) && (string_byte_length(text) == 0i64)) { pass NIL; }
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.ImePreedit);
+    e.text = raw own(text);
+    e.a = caret;
+    c.preedit = raw own(text);
+    drop put_event(q, move(e));
+    pass NIL;
+};
+// In the order of the keys: nobody is told of a key while an earlier one isn't known.
+func:tell_verdicts = NIL(ImeBusClient->:c, DesktopQueue->:q) never fails {
+    while (c.first < c.keys.count) decreases (c.keys.count - c.first) {
+        Key:k = c.keys[c.first];
+        if (!k.known) { pass NIL; }
+        DesktopBusEvent:e = raw desktop_event(DesktopNews.ImeKeyVerdict);
+        e.id = k.ticket;
+        e.b = is (k.used) : 1i64 : 0i64;
+        drop put_event(q, move(e));
+        c.first = c.first + 1i64;
+    }
+    drop list_clear(@c.keys);
+    c.first = 0i64;
+    pass NIL;
+};
+
+func:context_call = NIL(ImeBusClient->:c, BusConnection->:session, string:member, FrameEncoder->:b) {
+    if (!c.ready) { pass NIL; }
+    MessageHead:h = raw call_head(raw bus_name_of(c.engine), c.path, raw face_of(c.engine), member);
+    h.flags = FLAG_NO_REPLY;
+    CallId:x = relay call_async(session, @h, b, 0i64);
+    pass NIL;
+};
+func:plain_call = NIL(ImeBusClient->:c, BusConnection->:session, string:member) { FrameEncoder:nothing = raw frame_encoder(); relay context_call(c, session, member, @nothing); pass NIL; };
+// A field to type in has the keyboard, or hasn't any more.
+pub func:ime_focus_in = NIL(ImeBusClient->:c, BusConnection->:session) { c.focused = true; relay plain_call(c, session, "FocusIn"); pass NIL; };
+pub func:ime_focus_out = NIL(ImeBusClient->:c, BusConnection->:session) { c.focused = false; relay plain_call(c, session, "FocusOut"); pass NIL; };
+// What was being typed is given up: the caret went somewhere else.
+pub func:ime_reset = NIL(ImeBusClient->:c, BusConnection->:session) { relay plain_call(c, session, "Reset"); pass NIL; };
+// Where the caret is on the screen, so that the list of choices opens next to it.
+pub func:ime_set_cursor_rect = NIL(ImeBusClient->:c, BusConnection->:session, int32:x, int32:y, int32:w, int32:h) {
+    FrameEncoder:b = raw frame_encoder();
+    drop put_int32(@b, x);
+    drop put_int32(@b, y);
+    drop put_int32(@b, w);
+    drop put_int32(@b, h);
+    relay context_call(c, session, is (c.engine == Engine.Fcitx) : "SetCursorRect" : "SetCursorLocation", @b);
+    pass NIL;
+};
+// What is around the caret. Places count characters.
+pub func:ime_set_surrounding_text = NIL(ImeBusClient->:c, BusConnection->:session, string:text, uint32:caret, uint32:anchor) {
+    FrameEncoder:b = raw frame_encoder();
+    if (c.engine == Engine.Fcitx) { drop put_text(@b, text); }
+    else {
+        drop open_variant(@b, string_bytes("(sa{sv}sv)"));
+        drop open_struct(@b);
+        drop put_text(@b, "IBusText");
+        drop open_array(@b, string_bytes("{sv}"));
+        drop close_array(@b);
+        drop put_text(@b, text);
+        drop open_variant(@b, string_bytes("(sa{sv}av)"));
+        drop open_struct(@b);
+        drop put_text(@b, "IBusAttrList");
+        drop open_array(@b, string_bytes("{sv}"));
+        drop close_array(@b);
+        drop open_array(@b, string_bytes("v"));
+        drop close_array(@b);
+        drop close_struct(@b);
+        drop close_variant(@b);
+        drop close_struct(@b);
+        drop close_variant(@b);
+    }
+    drop put_uint32(@b, caret);
+    drop put_uint32(@b, anchor);
+    relay context_call(c, session, "SetSurroundingText", @b);
+    pass NIL;
+};
+// A key, as X11 has it: its keysym, its code there, its modifiers. The ticket, for ImeKeyVerdict, which always comes: until then the application does nothing with the key. `time_ms`: that of the X event.
+pub func:ime_process_key = int64(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q, uint32:keysym, uint32:keycode, uint32:modifiers, bool:released, uint32:time_ms, int64:now_ns) never fails {
+    c.last_ticket = c.last_ticket + 1i64;
+    Key:k = Key{ ticket: c.last_ticket, call: CallId{ id: 0i64 }, until: now_ns + VERDICT_NS, known: true, used: false };
+    if (c.ready) {
+        bool:fcitx = (c.engine == Engine.Fcitx);
+        MessageHead:h = raw call_head(raw bus_name_of(c.engine), c.path, raw face_of(c.engine), "ProcessKeyEvent");
+        FrameEncoder:b = raw frame_encoder();
+        drop put_uint32(@b, keysym);
+        // IBus counts keys as the kernel does, 8 less than X11
+        drop put_uint32(@b, is (fcitx || (keycode < 8u32)) : keycode : keycode - 8u32);
+        drop put_uint32(@b, is (fcitx || (!released)) : modifiers : modifiers | RELEASED);
+        if (fcitx) { drop put_bool(@b, released); drop put_uint32(@b, time_ms); }
+        k.call = call_async(session, @h, @b, 0i64) ?| CallId{ id: 0i64 };
+        k.known = (k.call.id == 0i64);
+    }
+    drop list_push(@c.keys, k);
+    drop tell_verdicts(c, q);
+    pass k.ticket;
+};
+pub func:ime_next_deadline = int64(ImeBusClient->:c) never fails {
+    int64:t = NEVER_NS;
+    int64:i = c.first;
+    while (i < c.keys.count) decreases (c.keys.count - i) { if ((!c.keys[i].known) && (c.keys[i].until < t)) { t = c.keys[i].until; } i = i + 1i64; }
+    pass t;
+};
+// A key whose verdict takes too long wasn't used. What still comes is thrown away.
+pub func:ime_on_tick = NIL(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q, int64:now_ns) never fails {
+    int64:i = c.first;
+    while (i < c.keys.count) decreases (c.keys.count - i) { Key:k = c.keys[i]; if ((!k.known) && (k.until <= now_ns)) { drop forget_call(session, k.call); k.known = true; k.used = false; c.keys[i] = k; } i = i + 1i64; }
+    drop tell_verdicts(c, q);
+    pass NIL;
+};
+
+// The string in one of IBus' serialized texts, (sa{sv}sv).
+func:ibus_text = Span(fixed uint8[]:m, ValueReader->:r) never fails {
+    Span:type = raw get_signature(m, r);
+    ValueReader:v = <-r;
+    drop skip_values(m, r, type);
+    if (!(raw is_text(raw span_of(m, type), "(sa{sv}sv)"))) { pass NO_SPAN; }
+    drop enter_struct(@v);
+    if (!(raw is_text(raw span_of(m, raw get_text(m, @v)), "IBusText"))) { pass NO_SPAN; }
+    int64:stop = raw enter_array(m, @v, 123u8);
+    v.at = stop;
+    pass (raw get_text(m, @v));
+};
+// The byte of a character of a text.
+func:byte_of_character = int64(fixed uint8[]:t, int64:k) never fails {
+    int64:left = k;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { if ((t[i] & 192u8) != 128u8) { if (left <= 0i64) { pass i; } left = left - 1i64; } i = i + 1i64; }
+    pass t.len;
+};
+func:take_fcitx_signal = NIL(ImeBusClient->:c, DesktopQueue->:q, fixed uint8[]:member, fixed uint8[]:type, fixed uint8[]:m, ValueReader:at) never fails {
+    ValueReader:r = at;
+    if ((raw is_text(member, "UpdateFormattedPreedit")) && (raw is_text(type, "a(si)i"))) {
+        DesktopBusEvent:e = raw desktop_event(DesktopNews.ImePreedit);
+        List<uint8>:t = raw list_init::<uint8>(64i64);
+        int64:stop = raw enter_array(m, @r, 40u8);
+        while (r.at < stop) decreases (stop - r.at) {
+            drop enter_struct(@r);
+            fixed uint8[]:part = raw span_of(m, raw get_text(m, @r));
+            int32:how = raw get_int32(m, @r);
+            int64:from = t.count;
+            int64:i = 0i64;
+            while (i < part.len) decreases (part.len - i) { drop list_push(@t, part[i]); i = i + 1i64; }
+            // Fcitx has 8 for underlined and 16 for highlighted
+            if (part.len > 0i64) { drop list_push(@e.numbers, from); drop list_push(@e.numbers, t.count); drop list_push(@e.numbers, (is ((how & 8i32) != 0i32) : 1i64 : 0i64) | (is ((how & 16i32) != 0i32) : 2i64 : 0i64)); }
+        }
+        int64:caret = (raw get_int32(m, @r)) => int64;
+        string:text = raw own_bytes(t[0i64...t.count]);
+        if ((t.count == 0i64) && (string_byte_length(c.preedit) == 0i64)) { pass NIL; }
+        e.a = is ((caret < 0i64) || (caret > t.count)) : -1i64 : caret;
+        e.text = raw own(text);
+        c.preedit = move(text);
+        drop put_event(q, move(e));
+        pass NIL;
+    }
+    if ((raw is_text(member, "ForwardKey")) && (raw is_text(type, "uub"))) {
+        DesktopBusEvent:e = raw desktop_event(DesktopNews.ImeForwardKey);
+        e.a = (raw get_uint32(m, @r)) => int64;
+        e.b = (raw get_uint32(m, @r)) => int64;
+        e.c = is (raw get_bool(m, @r)) : 1i64 : 0i64;
+        drop put_event(q, move(e));
+    }
+    pass NIL;
+};
+func:take_ibus_signal = NIL(ImeBusClient->:c, DesktopQueue->:q, fixed uint8[]:member, fixed uint8[]:type, fixed uint8[]:m, ValueReader:at) never fails {
+    ValueReader:r = at;
+    if ((raw is_text(member, "UpdatePreeditText")) && (raw is_text(type, "vub"))) {
+        fixed uint8[]:t = raw span_of(m, raw ibus_text(m, @r));
+        int64:caret = raw byte_of_character(t, (raw get_uint32(m, @r)) => int64);
+        c.shown = raw get_bool(m, @r);
+        c.caret = caret;
+        string:text = raw own_bytes(t);
+        if (c.shown) { drop tell_preedit(c, q, text, caret); } else { drop tell_preedit(c, q, "", -1i64); c.preedit = ""; }
+        pass NIL;
+    }
+    if (raw is_text(member, "HidePreeditText")) { drop tell_preedit(c, q, "", -1i64); pass NIL; }
+    if ((raw is_text(member, "ForwardKeyEvent")) && (raw is_text(type, "uuu"))) {
+        DesktopBusEvent:e = raw desktop_event(DesktopNews.ImeForwardKey);
+        e.a = (raw get_uint32(m, @r)) => int64;
+        uint32:code = raw get_uint32(m, @r);
+        uint32:modifiers = raw get_uint32(m, @r);
+        e.b = (modifiers & (~RELEASED)) => int64;
+        e.c = is ((modifiers & RELEASED) != 0u32) : 1i64 : 0i64;
+        drop put_event(q, move(e));
+    }
+    pass NIL;
+};
+
+func:become_ready = NIL(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q) {
+    bool:fcitx = (c.engine == Engine.Fcitx);
+    MatchRule:r = raw match_rule(raw bus_name_of(c.engine), c.path, raw face_of(c.engine), "");
+    c.signals = relay add_match_rule(session, @r);
+    c.ready = true;
+    FrameEncoder:b = raw frame_encoder();
+    if (fcitx) { drop put_uint64(@b, FCITX_ABILITIES); relay context_call(c, session, "SetCapability", @b); } else { drop put_uint32(@b, IBUS_ABILITIES); relay context_call(c, session, "SetCapabilities", @b); }
+    if (c.focused) { relay plain_call(c, session, "FocusIn"); }
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.ImeReady);
+    e.text = is (fcitx) : "fcitx" : "ibus";
+    drop put_event(q, move(e));
+    pass NIL;
+};
+// An event of the session bus. Whether it was for the input method.
+pub func:ime_on_event = bool(ImeBusClient->:c, BusConnection->:session, DesktopQueue->:q, BusEvent:e) never fails {
+    if (!c.started) { pass false; }
+    if (e.kind == BusEventKind.Disconnected) { drop leave_engine(c, session, q); c.started = false; c.heard = 0i64; pass false; }
+    if (e.id == 0i64) { pass false; }
+    if (e.kind == BusEventKind.NameOwner) {
+        bool:fcitx = (e.id == c.fcitx.id);
+        if ((!fcitx) && (e.id != c.ibus.id)) { pass false; }
+        if (c.heard < 2i64) { c.heard = c.heard + 1i64; }
+        // Another one with the same name has none of our contexts
+        Engine:which = is (fcitx) : Engine.Fcitx : Engine.IBus;
+        if (c.engine == which) { drop leave_engine(c, session, q); }
+        if (fcitx) { c.fcitx_there = e.good; } else { c.ibus_there = e.good; }
+        drop choose(c, session, q);
+        pass true;
+    }
+    if (e.kind == BusEventKind.Signal) {
+        if ((!c.ready) || (e.id != c.signals.id)) { pass false; }
+        string:whole = raw own_bytes(raw conn_bytes(session));
+        fixed uint8[]:m = string_bytes(whole);
+        fixed uint8[]:member = raw span_of(m, e.m.member);
+        fixed uint8[]:type = raw span_of(m, e.m.signature);
+        ValueReader:r = e.value;
+        if (((raw is_text(member, "CommitString")) && (raw is_text(type, "s"))) || ((raw is_text(member, "CommitText")) && (raw is_text(type, "v")))) {
+            Span:s = is (type[0i64] == 115u8) : (raw get_text(m, @r)) : (raw ibus_text(m, @r));
+            if (s.len == 0i64) { pass true; }
+            DesktopBusEvent:n = raw desktop_event(DesktopNews.ImeCommit);
+            n.text = raw own_bytes(raw span_of(m, s));
+            drop put_event(q, move(n));
+            pass true;
+        }
+        if ((raw is_text(member, "DeleteSurroundingText")) && (raw is_text(type, "iu"))) {
+            DesktopBusEvent:n = raw desktop_event(DesktopNews.ImeDeleteSurrounding);
+            n.a = (raw get_int32(m, @r)) => int64;
+            n.b = (raw get_uint32(m, @r)) => int64;
+            drop put_event(q, move(n));
+            pass true;
+        }
+        if (c.engine == Engine.Fcitx) { drop take_fcitx_signal(c, q, member, type, m, r); } else { drop take_ibus_signal(c, q, member, type, m, r); }
+        pass true;
+    }
+    if ((e.kind != BusEventKind.Reply) && (e.kind != BusEventKind.CallTimedOut) && (e.kind != BusEventKind.CallLost)) { pass false; }
+    bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+    string:whole = raw own_bytes(raw conn_bytes(session));
+    fixed uint8[]:m = string_bytes(whole);
+    ValueReader:r = e.value;
+    if (e.id == c.making.id) {
+        c.making = CallId{ id: 0i64 };
+        if (!good) { pass true; }
+        fixed uint8[]:type = raw span_of(m, e.m.signature);
+        if ((!(raw is_text(type, "o"))) && (!(raw is_text(type, "oay")))) { pass true; }
+        c.path = raw own_bytes(raw span_of(m, raw get_text(m, @r)));
+        Result<NIL>:x = become_ready(c, session, q);
+        if (x.is_error) { c.ready = false; }
+        pass true;
+    }
+    int64:i = c.first;
+    while (i < c.keys.count) decreases (c.keys.count - i) {
+        Key:k = c.keys[i];
+        if ((!k.known) && (k.call.id == e.id)) {
+            k.known = true;
+            k.used = false;
+            if (good) { if (raw is_text(raw span_of(m, e.m.signature), "b")) { k.used = raw get_bool(m, @r); } }
+            c.keys[i] = k;
+            drop tell_verdicts(c, q);
+            pass true;
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};

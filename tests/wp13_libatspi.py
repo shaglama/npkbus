@@ -40,14 +40,26 @@ class Room:
             time.sleep(0.02)
 
     def close(self) -> None:
-        # The launcher's own bus has its configuration there, and nothing else of this user has
-        for p in Path("/proc").glob("[0-9]*/environ"):
-            try:
-                if f"XDG_RUNTIME_DIR={self.env['XDG_RUNTIME_DIR']}\0".encode() in p.read_bytes() and int(p.parent.name) != os.getpid():
-                    os.kill(int(p.parent.name), 15)
-            except (OSError, ValueError):
-                pass
+        # Whoever has this folder in its environment was started for this room, and nobody else of this user has
+        def ours() -> list[int]:
+            found = []
+            for p in Path("/proc").glob("[0-9]*/environ"):
+                try:
+                    if f"XDG_RUNTIME_DIR={self.env['XDG_RUNTIME_DIR']}\0".encode() in p.read_bytes() and int(p.parent.name) not in (os.getpid(), self.launcher.pid):
+                        found.append(int(p.parent.name))
+                except OSError:
+                    pass
+            return found
+        self.launcher.terminate()
         self.launcher.wait()
+        end = time.monotonic() + 10
+        while (left := ours()) and time.monotonic() < end:
+            for pid in left:
+                try:
+                    os.kill(pid, 15)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
         self.other.close()
         self.daemon.close()
 
@@ -61,18 +73,19 @@ def with_libatspi(level: str) -> int:
 
 
 def talk(level: str, room: Room) -> int:
-    desk = Desk(program, level, room.env)
-    client = subprocess.Popen([PYTHON, "-B", suite.ROOT / "tests/atspi_client.py"], env=room.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    news: list[Asked] = []
+    desk = Desk(program, level, room.daemon.address, env=room.env)
+    client = subprocess.Popen([PYTHON, "-B", "-W", "ignore", suite.ROOT / "tests/atspi_client.py"], env=room.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    news: list[News] = []
 
     def go(until, seconds: float = 20):
         """Both sides go on until this is something"""
         end = time.monotonic() + seconds
         while True:
             desk.now = time.monotonic_ns()
-            news.extend(desk.step())
+            some = desk.step()
             if desk.state()["deadline"] <= desk.now:
-                news.extend(desk.tick())
+                some += desk.tick()
+            news.extend(n for n in some if n.news.startswith("A11y"))
             if (x := until()):
                 return x
             assert time.monotonic() < end, (desk.state(), news)
@@ -86,13 +99,13 @@ def talk(level: str, room: Room) -> int:
 
     client.stdout.readline()
     desk.now = time.monotonic_ns()
-    desk.open(room.daemon.address)
+    desk.start()
     end = time.monotonic() + 0.3
     go(lambda: time.monotonic() > end)
     assert desk.state()["phase"] == "Dormant" and ask("tree") is None
     room.other.call("org.a11y.Bus", "/org/a11y/bus", PROPERTIES, "Set", "ssv", "org.a11y.Status", "IsEnabled", Variant("b", True))
     go(lambda: news)
-    assert [n.news for n in news] == ["Activated"]
+    assert [n.news for n in news] == ["A11yActivated"]
     t = sample()
     for n in t.values():            # a name for each, to find it by
         n.name = n.name or f"node {n.id}"
@@ -129,7 +142,7 @@ def talk(level: str, room: Room) -> int:
                               (("value", "Volume", 0.1), ("SetValue", 4, 100000, 0, b"")), (("select", "Files", 2), ("SelectChild", 5, 10, 0, b""))):
         assert ask(*question) is True, question
         n = go(lambda: news)[0]
-        assert (n.request, n.node, n.a, n.b, n.text) == request, n
+        assert (n.request, n.id, n.a, n.b, n.text) == request, n
         news.clear()
     # And what changes is heard
     for event in "object:", "window:":
@@ -167,11 +180,11 @@ def talk(level: str, room: Room) -> int:
     news.clear()
     room.other.call("org.a11y.Bus", "/org/a11y/bus", PROPERTIES, "Set", "ssv", "org.a11y.Status", "IsEnabled", Variant("b", False))
     go(lambda: news)
-    assert [n.news for n in news] == ["Deactivated"] and ask("tree") is None
+    assert [n.news for n in news] == ["A11yDeactivated"] and ask("tree") is None
     client.stdin.close()
     client.wait(20)
     client.stdout.close()
-    desk.say(25)
+    desk.stop()
     desk.end()
     return count
 

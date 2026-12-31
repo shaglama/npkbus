@@ -1,0 +1,515 @@
+mod:mpris_inhibit;
+
+// Two things for programs that play or do something for a long time: keeping the computer awake, and being controlled by the media keys, the panel and the phone (MPRIS2).
+use "../contracts/types_errors.npk".*;
+use "../transport/bus_connection.npk".*;
+use "../transport/scm_socket.npk".{close_file};
+use "../wire/demarshaler.npk".{BusMessage};
+use "../wire/doubles.npk".*;
+use "../wire/marshaler.npk".*;
+use "../wire/values.npk".*;
+use "./desktop_events.npk".*;
+use "./portal_request_core.npk".{PORTAL, PORTAL_PATH, PortalCore, next_token, outcome_of_error};
+
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+
+// --- Keeping awake. The portal does it, or else the screen saver of the session, or else logind. Whoever does it lets go when this program ends, however it ends
+
+pub fixed uint32:KEEP_LOGIN = 1u32;             // the session doesn't end: there is work that isn't saved
+pub fixed uint32:KEEP_USER = 2u32;
+pub fixed uint32:KEEP_AWAKE = 4u32;             // the computer doesn't sleep
+pub fixed uint32:KEEP_SCREEN = 8u32;            // the screen stays on
+
+#[derive(Copy)]
+enum:Keeper = { Portal; ScreenSaver; Logind; Nobody; };
+struct:Hold = {
+    bool:used; int64:turn;
+    uint32:what; string:parent; string:reason;
+    Keeper:by;
+    CallId:call;                // the question that isn't answered yet
+    bool:held;
+    string:path; uint32:cookie; int32:file;         // what it is held by
+    bool:unwanted;              // it was let go before the answer came
+};
+pub struct:Inhibitor = { string:application; List<Hold>:holds; bool:no_portal; bool:no_saver; };
+pub func:inhibitor = Inhibitor(string:application) never fails { pass Inhibitor{ application: raw own(application), holds: raw list_init::<Hold>(0i64), no_portal: false, no_saver: false }; };
+
+fixed string:SAVER = "org.freedesktop.ScreenSaver";
+fixed string:LOGIN = "org.freedesktop.login1";
+func:ask_portal_for = CallId(PortalCore->:p, BusConnection->:session, Hold->:h) {
+    string:token = raw next_token(p);
+    MessageHead:m = raw call_head(raw PORTAL(), raw PORTAL_PATH(), "org.freedesktop.portal.Inhibit", "Inhibit");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, h.parent);
+    drop put_uint32(@b, h.what);
+    drop open_array(@b, string_bytes("{sv}"));
+    drop put_text_entry(@b, "handle_token", string_bytes(token));
+    drop put_text_entry(@b, "reason", string_bytes(h.reason));
+    drop close_array(@b);
+    CallId:c = relay call_async(session, @m, @b, 0i64);
+    pass c;
+};
+func:ask_saver_for = CallId(Inhibitor->:w, BusConnection->:session, Hold->:h) {
+    MessageHead:m = raw call_head(SAVER, "/org/freedesktop/ScreenSaver", SAVER, "Inhibit");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, w.application);
+    drop put_text(@b, h.reason);
+    CallId:c = relay call_async(session, @m, @b, 0i64);
+    pass c;
+};
+func:ask_logind_for = CallId(Inhibitor->:w, BusConnection->:system, Hold->:h) {
+    MessageHead:m = raw call_head(LOGIN, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, is ((h.what & KEEP_AWAKE) != 0u32) : (is ((h.what & KEEP_SCREEN) != 0u32) : "sleep:idle" : "sleep") : (is ((h.what & KEEP_SCREEN) != 0u32) : "idle" : "shutdown"));
+    drop put_text(@b, w.application);
+    drop put_text(@b, h.reason);
+    drop put_text(@b, "block");
+    CallId:c = relay call_async(system, @m, @b, 0i64);
+    pass c;
+};
+// Asks whoever is next, until somebody could be asked. Only the portal and logind can do anything but keep the screen on.
+func:ask_next = NIL(Inhibitor->:w, PortalCore->:p, BusConnection->:session, BusConnection->:system, DesktopQueue->:q, int64:i) never fails {
+    int64:tries = 4i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries - 1i64;
+        if ((w.holds[i].by == Keeper.Portal) && (w.no_portal || ((raw conn_state(session)) == ConnState.Closed))) { w.holds[i].by = Keeper.ScreenSaver; }
+        if ((w.holds[i].by == Keeper.ScreenSaver) && (w.no_saver || ((w.holds[i].what & KEEP_SCREEN) == 0u32) || ((raw conn_state(session)) == ConnState.Closed))) { w.holds[i].by = Keeper.Logind; }
+        if ((w.holds[i].by == Keeper.Logind) && ((raw conn_state(system)) == ConnState.Closed)) { w.holds[i].by = Keeper.Nobody; }
+        CallId:c = CallId{ id: 0i64 };
+        pick (w.holds[i].by) {
+            (Keeper.Portal) { c = ask_portal_for(p, session, @w.holds[i]) ?| c; },
+            (Keeper.ScreenSaver) { c = ask_saver_for(w, session, @w.holds[i]) ?| c; },
+            (Keeper.Logind) { c = ask_logind_for(w, system, @w.holds[i]) ?| c; },
+            (Keeper.Nobody) { drop put_news(q, DesktopNews.InhibitReady, raw number(w.holds[i].turn, i), DesktopOutcome.Unavailable); drop end_hold(w, i); pass NIL; }
+        }
+        w.holds[i].call = c;
+        if (c.id != 0i64) { pass NIL; }
+        drop next_keeper(w, i);
+    }
+    pass NIL;
+};
+func:next_keeper = NIL(Inhibitor->:w, int64:i) never fails {
+    pick (w.holds[i].by) { (Keeper.Portal) { w.holds[i].by = Keeper.ScreenSaver; }, (Keeper.ScreenSaver) { w.holds[i].by = Keeper.Logind; }, (*) { w.holds[i].by = Keeper.Nobody; } }
+    pass NIL;
+};
+func:number = int64(int64:turn, int64:place) pure never fails { pass ((turn * 65536i64) + place + 1i64); };
+func:end_hold = NIL(Inhibitor->:w, int64:i) never fails {
+    drop close_file(w.holds[i].file);
+    w.holds[i].file = -1i32;
+    w.holds[i].used = false;
+    w.holds[i].turn = w.holds[i].turn + 1i64;
+    w.holds[i].path = "";
+    w.holds[i].call = CallId{ id: 0i64 };
+    pass NIL;
+};
+
+// Keeps the computer from something (KEEP_...) until let_go. The number of the hold; InhibitReady says whether anybody does it.
+pub func:portal_inhibit = int64(Inhibitor->:w, PortalCore->:p, BusConnection->:session, BusConnection->:system, DesktopQueue->:q, uint32:what, string:parent, string:reason) never fails {
+    int64:i = 0i64;
+    while (i < w.holds.count) decreases (w.holds.count - i) { if (!w.holds[i].used) { break; } i = i + 1i64; }
+    if (i >= w.holds.count) {
+        i = w.holds.count;
+        drop list_push(@w.holds, Hold{ used: false, turn: 0i64, what: 0u32, parent: "", reason: "", by: Keeper.Portal, call: CallId{ id: 0i64 }, held: false, path: "", cookie: 0u32, file: -1i32, unwanted: false });
+    }
+    w.holds[i].used = true;
+    w.holds[i].what = what & 15u32;
+    w.holds[i].parent = raw own(parent);
+    w.holds[i].reason = raw own(reason);
+    w.holds[i].by = Keeper.Portal;
+    w.holds[i].held = false;
+    w.holds[i].unwanted = false;
+    int64:id = raw number(w.holds[i].turn, i);
+    drop ask_next(w, p, session, system, q, i);
+    pass id;
+};
+func:send_release = NIL(Inhibitor->:w, BusConnection->:session, int64:i) never fails {
+    FrameEncoder:b = raw frame_encoder();
+    if (w.holds[i].by == Keeper.Portal) {
+        MessageHead:h = raw call_head(raw PORTAL(), w.holds[i].path, "org.freedesktop.portal.Request", "Close");
+        h.flags = FLAG_NO_REPLY;
+        Result<CallId>:r = call_async(session, @h, @b, 0i64);
+        if (r.is_error) { }
+    }
+    if (w.holds[i].by == Keeper.ScreenSaver) {
+        MessageHead:h = raw call_head(SAVER, "/org/freedesktop/ScreenSaver", SAVER, "UnInhibit");
+        h.flags = FLAG_NO_REPLY;
+        drop put_uint32(@b, w.holds[i].cookie);
+        Result<CallId>:r = call_async(session, @h, @b, 0i64);
+        if (r.is_error) { }
+    }
+    pass NIL;                   // logind lets go when the descriptor is closed
+};
+pub func:let_go_of = NIL(Inhibitor->:w, BusConnection->:session, int64:id) never fails {
+    if (id <= 0i64) { pass NIL; }
+    int64:i = (id - 1i64) % 65536i64;
+    if (i >= w.holds.count) { pass NIL; }
+    if ((!w.holds[i].used) || (w.holds[i].turn != (id - 1i64) / 65536i64)) { pass NIL; }
+    if (!w.holds[i].held) { w.holds[i].unwanted = true; pass NIL; }             // as soon as there is something to let go of
+    drop send_release(w, session, i);
+    drop end_hold(w, i);
+    pass NIL;
+};
+// Whoever held something has gone, and lets go of it.
+func:lose_holds = NIL(Inhibitor->:w, DesktopQueue->:q, bool:portal, bool:saver, bool:logind) never fails {
+    int64:i = 0i64;
+    while (i < w.holds.count) decreases (w.holds.count - i) {
+        if (w.holds[i].used && w.holds[i].held && ((portal && (w.holds[i].by == Keeper.Portal)) || (saver && (w.holds[i].by == Keeper.ScreenSaver)) || (logind && (w.holds[i].by == Keeper.Logind)))) {
+            drop put_news(q, DesktopNews.InhibitReady, raw number(w.holds[i].turn, i), DesktopOutcome.PeerGone);
+            drop end_hold(w, i);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:portal_changed = NIL(Inhibitor->:w, DesktopQueue->:q) never fails { w.no_portal = false; drop lose_holds(w, q, true, false, false); pass NIL; };
+// An event of the session bus, or with `of_system` of the system bus.
+pub func:inhibitor_on_event = bool(Inhibitor->:w, PortalCore->:p, BusConnection->:session, BusConnection->:system, bool:of_system, DesktopQueue->:q, BusEvent:e) never fails {
+    if (e.kind == BusEventKind.Disconnected) { drop lose_holds(w, q, !of_system, !of_system, of_system); if (!of_system) { w.no_portal = false; w.no_saver = false; } pass false; }
+    if ((e.id == 0i64) || ((e.kind != BusEventKind.Reply) && (e.kind != BusEventKind.CallTimedOut) && (e.kind != BusEventKind.CallLost))) { pass false; }
+    int64:i = 0i64;
+    while (i < w.holds.count) decreases (w.holds.count - i) { if (w.holds[i].used && (w.holds[i].call.id == e.id) && ((w.holds[i].by == Keeper.Logind) == of_system)) { break; } i = i + 1i64; }
+    if (i >= w.holds.count) { pass false; }
+    w.holds[i].call = CallId{ id: 0i64 };
+    bool:good = ((e.kind == BusEventKind.Reply) && e.good);
+    string:whole = "";
+    int32:file = -1i32;
+    if (of_system) { whole = raw own_bytes(raw conn_bytes(system)); } else { whole = raw own_bytes(raw conn_bytes(session)); }
+    fixed uint8[]:m = string_bytes(whole);
+    fixed uint8[]:type = raw span_of(m, e.m.signature);
+    ValueReader:r = e.value;
+    if (good) {
+        pick (w.holds[i].by) {
+            (Keeper.Portal) { good = raw is_text(type, "o"); if (good) { w.holds[i].path = raw own_bytes(raw span_of(m, raw get_text(m, @r))); } },
+            (Keeper.ScreenSaver) { good = raw is_text(type, "u"); if (good) { w.holds[i].cookie = raw get_uint32(m, @r); } },
+            (*) { good = raw is_text(type, "h"); if (good) { file = raw conn_take_fd(system, raw get_uint32(m, @r)); w.holds[i].file = file; } }
+        }
+    }
+    if (!good) {
+        // Whoever isn't there needn't be asked again
+        if (e.kind == BusEventKind.Reply) {
+            bool:nobody = ((raw outcome_of_error(raw span_of(m, e.m.error_name))) == DesktopOutcome.Unavailable);
+            if (nobody && (w.holds[i].by == Keeper.Portal)) { w.no_portal = true; }
+            if (nobody && (w.holds[i].by == Keeper.ScreenSaver)) { w.no_saver = true; }
+        }
+        if (w.holds[i].unwanted) { drop end_hold(w, i); pass true; }
+        drop next_keeper(w, i);
+        drop ask_next(w, p, session, system, q, i);
+        pass true;
+    }
+    w.holds[i].held = true;
+    if (w.holds[i].unwanted) { drop send_release(w, session, i); drop end_hold(w, i); pass true; }
+    drop put_news(q, DesktopNews.InhibitReady, raw number(w.holds[i].turn, i), DesktopOutcome.Done);
+    pass true;
+};
+pub func:end_inhibitor = NIL(Inhibitor->:w) never fails { int64:i = 0i64; while (i < w.holds.count) decreases (w.holds.count - i) { if (w.holds[i].used) { drop end_hold(w, i); } i = i + 1i64; } pass NIL; };
+
+// --- MPRIS2: a player that others control
+
+#[derive(Copy)]
+pub enum:Playback = { Stopped; Playing; Paused; };
+#[derive(Copy)]
+pub enum:Repeat = { None; Track; Playlist; };
+pub struct:PlayerTrack = {
+    string:path;                    // an object path that names it, like /org/app/track/7, or "" when nothing is loaded
+    int64:length_us;                // 0 when nobody knows
+    string:title; string:album; string:url; string:art_url;
+    List<string>:artists;
+};
+pub struct:PlayerState = {
+    Playback:playback; Repeat:repeat; bool:shuffle; bool:fullscreen;
+    int64:rate; int64:least_rate; int64:most_rate; int64:volume;            // millionths
+    PlayerTrack:track;
+    bool:can_next; bool:can_previous; bool:can_play; bool:can_pause; bool:can_seek; bool:can_raise; bool:can_quit; bool:can_fullscreen; bool:can_control;
+};
+pub func:player_track = PlayerTrack(string:path, string:title, int64:length_us) never fails {
+    pass PlayerTrack{ path: raw own(path), length_us: length_us, title: raw own(title), album: "", url: "", art_url: "", artists: raw list_init::<string>(0i64) };
+};
+pub func:player_state = PlayerState() never fails {
+    pass PlayerState{ playback: Playback.Stopped, repeat: Repeat.None, shuffle: false, fullscreen: false, rate: MILLION, least_rate: MILLION, most_rate: MILLION, volume: MILLION, track: raw player_track("", "", 0i64),
+                      can_next: false, can_previous: false, can_play: false, can_pause: false, can_seek: false, can_raise: false, can_quit: false, can_fullscreen: false, can_control: true };
+};
+fixed string:PLAYER_PATH = "/org/mpris/MediaPlayer2";
+fixed string:ROOT_FACE = "org.mpris.MediaPlayer2";
+fixed string:PLAYER_FACE = "org.mpris.MediaPlayer2.Player";
+func:root_members = string() never fails {
+    pass "m Raise||\nm Quit||\np CanQuit|b|read\np Fullscreen|b|readwrite\np CanSetFullscreen|b|read\np CanRaise|b|read\np HasTrackList|b|read\np Identity|s|read\np DesktopEntry|s|read\np SupportedUriSchemes|as|read\np SupportedMimeTypes|as|read";
+};
+func:player_members = string() never fails {
+    pass "m Next||\nm Previous||\nm Pause||\nm PlayPause||\nm Stop||\nm Play||\nm Seek|Offset:x|\nm SetPosition|TrackId:o,Position:x|\nm OpenUri|Uri:s|\ns Seeked|Position:x\np PlaybackStatus|s|read\np LoopStatus|s|readwrite\np Rate|d|readwrite\np Shuffle|b|readwrite\np Metadata|a{sv}|read\np Volume|d|readwrite\np Position|x|read\np MinimumRate|d|read\np MaximumRate|d|read\np CanGoNext|b|read\np CanGoPrevious|b|read\np CanPlay|b|read\np CanPause|b|read\np CanSeek|b|read\np CanControl|b|read";
+};
+// The places of what changes, for PropertiesChanged
+fixed int64:PLAYER_CHANGES = 14i64;
+func:change_name = string(int64:k) never fails {
+    pick (k) {
+        (0i64) { pass "PlaybackStatus"; }, (1i64) { pass "LoopStatus"; }, (2i64) { pass "Rate"; }, (3i64) { pass "Shuffle"; }, (4i64) { pass "Metadata"; }, (5i64) { pass "Volume"; }, (6i64) { pass "MinimumRate"; }, (7i64) { pass "MaximumRate"; },
+        (8i64) { pass "CanGoNext"; }, (9i64) { pass "CanGoPrevious"; }, (10i64) { pass "CanPlay"; }, (11i64) { pass "CanPause"; }, (12i64) { pass "CanSeek"; }, (13i64) { pass "CanControl"; },
+        (14i64) { pass "CanQuit"; }, (15i64) { pass "Fullscreen"; }, (16i64) { pass "CanSetFullscreen"; }, (*) { pass "CanRaise"; }
+    }
+};
+pub struct:MprisPlayer = {
+    bool:on_bus;
+    string:short_name; int64:process;           // org.mpris.MediaPlayer2.<short_name>, and when that is taken with .instance<process>
+    string:identity; string:desktop_entry; string:schemes; string:types;        // the last two: with a space between each
+    ObjectRegId:object; CallId:naming; bool:second; string:name;
+    PlayerState:state;
+    int64:position_us; int64:told_ns;           // where it was, and when that was said
+};
+// `short_name`: letters, digits and _. `schemes` like "file http", `types` like "audio/flac video/webm".
+pub func:mpris_player = MprisPlayer(string:short_name, int64:process, string:identity, string:desktop_entry, string:schemes, string:types) never fails {
+    pass MprisPlayer{ on_bus: false, short_name: raw own(short_name), process: process, identity: raw own(identity), desktop_entry: raw own(desktop_entry), schemes: raw own(schemes), types: raw own(types), object: ObjectRegId{ id: 0i64 },
+                      naming: CallId{ id: 0i64 }, second: false, name: "", state: raw player_state(), position_us: 0i64, told_ns: 0i64 };
+};
+func:ask_name = NIL(MprisPlayer->:w, BusConnection->:session) {
+    string:name = string_concat("org.mpris.MediaPlayer2.", w.short_name);
+    if (w.second) { name = string_concat(name, `.instance&{w.process}`); }
+    w.naming = relay request_name(session, name, 4u32);
+    w.name = move(name);
+    pass NIL;
+};
+pub func:mpris_start = NIL(MprisPlayer->:w, BusConnection->:session) {
+    if (w.on_bus) { fail EBusBadUse; }
+    w.object = relay register_object_handler(session, PLAYER_PATH, false);
+    relay add_object_interface(session, w.object, ROOT_FACE, raw root_members());
+    relay add_object_interface(session, w.object, PLAYER_FACE, raw player_members());
+    w.second = false;
+    relay ask_name(w, session);
+    w.on_bus = true;
+    pass NIL;
+};
+pub func:mpris_stop = NIL(MprisPlayer->:w, BusConnection->:session) never fails {
+    if (!w.on_bus) { pass NIL; }
+    drop unregister_object(session, w.object);
+    Result<CallId>:r = release_name(session, w.name);
+    if (r.is_error) { }
+    w.on_bus = false;
+    pass NIL;
+};
+
+func:put_any_bool = NIL(FrameEncoder->:e, bool:v) never fails { drop open_variant(e, string_bytes("b")); drop put_bool(e, v); drop close_variant(e); pass NIL; };
+func:put_any_double = NIL(FrameEncoder->:e, int64:v) never fails { drop open_variant(e, string_bytes("d")); drop put_double(e, raw double_of(v)); drop close_variant(e); pass NIL; };
+func:put_any_text = NIL(FrameEncoder->:e, string:v) never fails { drop open_variant(e, string_bytes("s")); drop put_text(e, v); drop close_variant(e); pass NIL; };
+func:put_words = NIL(FrameEncoder->:e, string:words) never fails {
+    drop open_variant(e, string_bytes("as"));
+    drop open_array(e, string_bytes("s"));
+    fixed uint8[]:t = string_bytes(words);
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i <= t.len) decreases (t.len - i) {
+        bool:stops = (i == t.len);
+        if (!stops) { stops = (t[i] == 32u8); }
+        if (stops) { if (i > from) { drop put_string(e, t[from...i]); } from = i + 1i64; }
+        i = i + 1i64;
+    }
+    drop close_array(e);
+    drop close_variant(e);
+    pass NIL;
+};
+func:put_track = NIL(FrameEncoder->:e, PlayerTrack->:t) never fails {
+    drop open_variant(e, string_bytes("a{sv}"));
+    drop open_array(e, string_bytes("{sv}"));
+    if (string_byte_length(t.path) > 0i64) {
+        drop open_pair(e);
+        drop put_text(e, "mpris:trackid");
+        drop open_variant(e, string_bytes("o"));
+        drop put_path(e, string_bytes(t.path));
+        drop close_variant(e);
+        drop close_pair(e);
+        if (t.length_us > 0i64) { drop open_pair(e); drop put_text(e, "mpris:length"); drop open_variant(e, string_bytes("x")); drop put_int64(e, t.length_us); drop close_variant(e); drop close_pair(e); }
+        if (string_byte_length(t.title) > 0i64) { drop put_text_entry(e, "xesam:title", string_bytes(t.title)); }
+        if (string_byte_length(t.album) > 0i64) { drop put_text_entry(e, "xesam:album", string_bytes(t.album)); }
+        if (string_byte_length(t.url) > 0i64) { drop put_text_entry(e, "xesam:url", string_bytes(t.url)); }
+        if (string_byte_length(t.art_url) > 0i64) { drop put_text_entry(e, "mpris:artUrl", string_bytes(t.art_url)); }
+        if (t.artists.count > 0i64) {
+            drop open_pair(e);
+            drop put_text(e, "xesam:artist");
+            drop open_variant(e, string_bytes("as"));
+            drop open_array(e, string_bytes("s"));
+            int64:i = 0i64;
+            while (i < t.artists.count) decreases (t.artists.count - i) { drop put_text(e, t.artists[i]); i = i + 1i64; }
+            drop close_array(e);
+            drop close_variant(e);
+            drop close_pair(e);
+        }
+    }
+    drop close_array(e);
+    drop close_variant(e);
+    pass NIL;
+};
+func:put_change = NIL(MprisPlayer->:w, FrameEncoder->:e, int64:k) never fails {
+    pick (k) {
+        (0i64) { drop put_any_text(e, is (w.state.playback == Playback.Playing) : "Playing" : (is (w.state.playback == Playback.Paused) : "Paused" : "Stopped")); },
+        (1i64) { drop put_any_text(e, is (w.state.repeat == Repeat.Track) : "Track" : (is (w.state.repeat == Repeat.Playlist) : "Playlist" : "None")); },
+        (2i64) { drop put_any_double(e, w.state.rate); }, (3i64) { drop put_any_bool(e, w.state.shuffle); }, (4i64) { drop put_track(e, @w.state.track); }, (5i64) { drop put_any_double(e, w.state.volume); },
+        (6i64) { drop put_any_double(e, w.state.least_rate); }, (7i64) { drop put_any_double(e, w.state.most_rate); }, (8i64) { drop put_any_bool(e, w.state.can_next); }, (9i64) { drop put_any_bool(e, w.state.can_previous); },
+        (10i64) { drop put_any_bool(e, w.state.can_play); }, (11i64) { drop put_any_bool(e, w.state.can_pause); }, (12i64) { drop put_any_bool(e, w.state.can_seek); }, (13i64) { drop put_any_bool(e, w.state.can_control); },
+        (14i64) { drop put_any_bool(e, w.state.can_quit); }, (15i64) { drop put_any_bool(e, w.state.fullscreen); }, (16i64) { drop put_any_bool(e, w.state.can_fullscreen); }, (*) { drop put_any_bool(e, w.state.can_raise); }
+    }
+    pass NIL;
+};
+// Where the player is now: it goes on by itself while it plays.
+func:position_at = int64(MprisPlayer->:w, int64:now_ns) never fails {
+    int64:p = w.position_us;
+    if ((w.state.playback == Playback.Playing) && (now_ns > w.told_ns)) {
+        int64:us = (now_ns - w.told_ns) / 1000i64;
+        int64:most = 9000000000000i64;
+        us = is (us > most) : most : us;
+        p = p + (((us / 1000i64) * w.state.rate) / 1000i64) + (((us % 1000i64) * w.state.rate) / MILLION);
+    }
+    if ((w.state.track.length_us > 0i64) && (p > w.state.track.length_us)) { p = w.state.track.length_us; }
+    pass (is (p < 0i64) : 0i64 : p);
+};
+func:same_track = bool(PlayerTrack->:x, PlayerTrack->:y) never fails {
+    if ((x.length_us != y.length_us) || (x.artists.count != y.artists.count)) { pass false; }
+    if ((!(raw same_bytes(string_bytes(x.path), string_bytes(y.path)))) || (!(raw same_bytes(string_bytes(x.title), string_bytes(y.title)))) || (!(raw same_bytes(string_bytes(x.album), string_bytes(y.album))))) { pass false; }
+    if ((!(raw same_bytes(string_bytes(x.url), string_bytes(y.url)))) || (!(raw same_bytes(string_bytes(x.art_url), string_bytes(y.art_url))))) { pass false; }
+    int64:i = 0i64;
+    while (i < x.artists.count) decreases (x.artists.count - i) { if (!(raw same_bytes(string_bytes(x.artists[i]), string_bytes(y.artists[i])))) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:put_signal_changes = NIL(MprisPlayer->:w, BusConnection->:session, string:face, int64:bits, int64:from, int64:to) {
+    if (((bits >> from) & ((1i64 << (to - from)) - 1i64)) == 0i64) { pass NIL; }
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, face);
+    drop open_array(@b, string_bytes("{sv}"));
+    int64:k = from;
+    while (k < to) decreases (to - k) { if (((bits >> k) & 1i64) != 0i64) { drop open_pair(@b); drop put_text(@b, raw change_name(k)); drop put_change(w, @b, k); drop close_pair(@b); } k = k + 1i64; }
+    drop close_array(@b);
+    drop open_array(@b, string_bytes("s"));
+    drop close_array(@b);
+    MessageHead:h = raw signal_head(PLAYER_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    relay emit_signal(session, @h, @b);
+    pass NIL;
+};
+// What the player does now, and where it is. Whoever controls it is told what is different. With `jumped` it didn't get there by playing.
+pub func:mpris_update = NIL(MprisPlayer->:w, BusConnection->:session, move PlayerState:s, int64:position_us, bool:jumped, int64:now_ns) {
+    int64:bits = 0i64;
+    if (w.state.playback != s.playback) { bits = bits | 1i64; }
+    if (w.state.repeat != s.repeat) { bits = bits | 2i64; }
+    if (w.state.rate != s.rate) { bits = bits | 4i64; }
+    if (w.state.shuffle != s.shuffle) { bits = bits | 8i64; }
+    if (!(raw same_track(@w.state.track, @s.track))) { bits = bits | 16i64; }
+    if (w.state.volume != s.volume) { bits = bits | 32i64; }
+    if (w.state.least_rate != s.least_rate) { bits = bits | 64i64; }
+    if (w.state.most_rate != s.most_rate) { bits = bits | 128i64; }
+    if (w.state.can_next != s.can_next) { bits = bits | 256i64; }
+    if (w.state.can_previous != s.can_previous) { bits = bits | 512i64; }
+    if (w.state.can_play != s.can_play) { bits = bits | 1024i64; }
+    if (w.state.can_pause != s.can_pause) { bits = bits | 2048i64; }
+    if (w.state.can_seek != s.can_seek) { bits = bits | 4096i64; }
+    if (w.state.can_control != s.can_control) { bits = bits | 8192i64; }
+    if (w.state.can_quit != s.can_quit) { bits = bits | 16384i64; }
+    if (w.state.fullscreen != s.fullscreen) { bits = bits | 32768i64; }
+    if (w.state.can_fullscreen != s.can_fullscreen) { bits = bits | 65536i64; }
+    if (w.state.can_raise != s.can_raise) { bits = bits | 131072i64; }
+    w.state = move(s);
+    w.position_us = position_us;
+    w.told_ns = now_ns;
+    if (!w.on_bus) { pass NIL; }
+    relay put_signal_changes(w, session, PLAYER_FACE, bits, 0i64, PLAYER_CHANGES);
+    relay put_signal_changes(w, session, ROOT_FACE, bits, PLAYER_CHANGES, 18i64);
+    if (jumped) {
+        FrameEncoder:b = raw frame_encoder();
+        drop put_int64(@b, position_us);
+        MessageHead:h = raw signal_head(PLAYER_PATH, PLAYER_FACE, "Seeked");
+        relay emit_signal(session, @h, @b);
+    }
+    pass NIL;
+};
+
+func:put_player_property = NIL(MprisPlayer->:w, FrameEncoder->:e, fixed uint8[]:name, int64:now_ns) never fails {
+    int64:k = 0i64;
+    while (k < 18i64) decreases (18i64 - k) { if (raw is_text(name, raw change_name(k))) { drop put_change(w, e, k); pass NIL; } k = k + 1i64; }
+    if (raw is_text(name, "Position")) { drop open_variant(e, string_bytes("x")); drop put_int64(e, raw position_at(w, now_ns)); drop close_variant(e); }
+    else if (raw is_text(name, "Identity")) { drop put_any_text(e, w.identity); }
+    else if (raw is_text(name, "DesktopEntry")) { drop put_any_text(e, w.desktop_entry); }
+    else if (raw is_text(name, "SupportedUriSchemes")) { drop put_words(e, w.schemes); }
+    else if (raw is_text(name, "SupportedMimeTypes")) { drop put_words(e, w.types); }
+    else { drop put_any_bool(e, false); }               // HasTrackList
+    pass NIL;
+};
+func:asked = NIL(DesktopQueue->:q, PlayerCommand:command, int64:a, fixed uint8[]:text) never fails {
+    DesktopBusEvent:e = raw desktop_event(DesktopNews.PlayerAsked);
+    e.command = command;
+    e.a = a;
+    e.text = raw own_bytes(text);
+    drop put_event(q, move(e));
+    pass NIL;
+};
+pub func:mpris_on_event = bool(MprisPlayer->:w, BusConnection->:session, DesktopQueue->:q, BusEvent:e, int64:now_ns) never fails {
+    if (e.kind == BusEventKind.Disconnected) { w.on_bus = false; w.naming = CallId{ id: 0i64 }; }
+    if ((!w.on_bus) || (e.id == 0i64)) { pass false; }
+    if (((e.kind == BusEventKind.Reply) || (e.kind == BusEventKind.CallTimedOut) || (e.kind == BusEventKind.CallLost)) && (e.id == w.naming.id)) {
+        string:whole = raw own_bytes(raw conn_bytes(session));
+        fixed uint8[]:m = string_bytes(whole);
+        w.naming = CallId{ id: 0i64 };
+        uint32:how = 0u32;
+        if ((e.kind == BusEventKind.Reply) && e.good && (raw is_text(raw span_of(m, e.m.signature), "u"))) { ValueReader:r = e.value; how = raw get_uint32(m, @r); }
+        if (((how == 2u32) || (how == 3u32)) && (!w.second)) { w.second = true; Result<NIL>:x = ask_name(w, session); if (x.is_error) { } pass true; }
+        if ((how == 1u32) || (how == 4u32)) { DesktopBusEvent:n = raw desktop_event(DesktopNews.PlayerNamed); n.text = raw own(w.name); drop put_event(q, move(n)); }
+        pass true;
+    }
+    if ((e.id != w.object.id) || ((e.kind != BusEventKind.MethodCall) && (e.kind != BusEventKind.PropertyGet) && (e.kind != BusEventKind.PropertySet) && (e.kind != BusEventKind.PropertyGetAll))) { pass false; }
+    string:whole = raw own_bytes(raw conn_bytes(session));
+    fixed uint8[]:m = string_bytes(whole);
+    ValueReader:r = e.value;
+    FrameEncoder:b = raw frame_encoder();
+    fixed uint8[]:none = m[0i64...0i64];
+    fixed uint8[]:name = raw span_of(m, e.part);
+    fixed uint8[]:member = raw span_of(m, e.m.member);
+    bool:control = w.state.can_control;
+    if (e.kind == BusEventKind.PropertyGet) { drop put_player_property(w, @b, name, now_ns); }
+    else if (e.kind == BusEventKind.PropertyGetAll) {
+        drop open_array(@b, string_bytes("{sv}"));
+        int64:k = is (e.place == 0i64) : PLAYER_CHANGES : 0i64;
+        int64:to = is (e.place == 0i64) : 18i64 : PLAYER_CHANGES;
+        while (k < to) decreases (to - k) { drop open_pair(@b); drop put_text(@b, raw change_name(k)); drop put_change(w, @b, k); drop close_pair(@b); k = k + 1i64; }
+        string[6]:more = ["HasTrackList", "Identity", "DesktopEntry", "SupportedUriSchemes", "SupportedMimeTypes", "Position"];
+        k = is (e.place == 0i64) : 0i64 : 5i64;
+        to = is (e.place == 0i64) : 5i64 : 6i64;
+        while (k < to) decreases (to - k) { drop open_pair(@b); drop put_text(@b, more[k]); drop put_player_property(w, @b, string_bytes(more[k]), now_ns); drop close_pair(@b); k = k + 1i64; }
+        drop close_array(@b);
+    }
+    else if (e.kind == BusEventKind.PropertySet) {
+        Span:type = raw get_signature(m, @r);
+        if (raw is_text(name, "Fullscreen")) { if (w.state.can_fullscreen) { drop asked(q, PlayerCommand.SetFullscreen, is (raw get_bool(m, @r)) : 1i64 : 0i64, none); } }
+        else if (control) {
+            if (raw is_text(name, "Volume")) { int64:v = raw millionths_of(raw get_uint64(m, @r)); if (v != NOT_A_NUMBER) { drop asked(q, PlayerCommand.SetVolume, is (v < 0i64) : 0i64 : v, none); } }
+            else if (raw is_text(name, "Rate")) {
+                int64:v = raw millionths_of(raw get_uint64(m, @r));
+                if (v == 0i64) { drop asked(q, PlayerCommand.Pause, 0i64, none); } else if ((v >= w.state.least_rate) && (v <= w.state.most_rate)) { drop asked(q, PlayerCommand.SetRate, v, none); }
+            }
+            else if (raw is_text(name, "Shuffle")) { drop asked(q, PlayerCommand.SetShuffle, is (raw get_bool(m, @r)) : 1i64 : 0i64, none); }
+            else { fixed uint8[]:how = raw span_of(m, raw get_text(m, @r)); drop asked(q, PlayerCommand.SetLoop, is (raw is_text(how, "Track")) : 1i64 : (is (raw is_text(how, "Playlist")) : 2i64 : 0i64), none); }
+        }
+    }
+    else if (e.place == 0i64) {
+        bool:raises = raw is_text(member, "Raise");
+        if (is (raises) : w.state.can_raise : w.state.can_quit) { drop asked(q, is (raises) : PlayerCommand.Raise : PlayerCommand.Quit, 0i64, none); }
+    }
+    else if (control) {
+        if (raw is_text(member, "Next")) { if (w.state.can_next) { drop asked(q, PlayerCommand.Next, 0i64, none); } }
+        else if (raw is_text(member, "Previous")) { if (w.state.can_previous) { drop asked(q, PlayerCommand.Previous, 0i64, none); } }
+        else if (raw is_text(member, "Pause")) { if (w.state.can_pause) { drop asked(q, PlayerCommand.Pause, 0i64, none); } }
+        else if (raw is_text(member, "PlayPause")) {
+            if (!w.state.can_pause) { drop reply_error_to(session, e.call, "NotSupported", "it can't be paused"); pass true; }
+            drop asked(q, PlayerCommand.PlayPause, 0i64, none);
+        }
+        else if (raw is_text(member, "Stop")) { drop asked(q, PlayerCommand.Stop, 0i64, none); }
+        else if (raw is_text(member, "Play")) { if (w.state.can_play) { drop asked(q, PlayerCommand.Play, 0i64, none); } }
+        else if (raw is_text(member, "OpenUri")) { drop asked(q, PlayerCommand.OpenUri, 0i64, raw span_of(m, raw get_text(m, @r))); }
+        else if (w.state.can_seek) {
+            if (raw is_text(member, "Seek")) { drop asked(q, PlayerCommand.Seek, raw get_int64(m, @r), none); }
+            else {
+                fixed uint8[]:track = raw span_of(m, raw get_text(m, @r));
+                int64:to = raw get_int64(m, @r);
+                // Of another track, or not in this one: it came too late
+                if ((raw same_bytes(track, string_bytes(w.state.track.path))) && (to >= 0i64) && ((w.state.track.length_us == 0i64) || (to <= w.state.track.length_us))) { drop asked(q, PlayerCommand.SetPosition, to, track); }
+            }
+        }
+    }
+    Result<NIL>:x = reply_return(session, e.call, @b);
+    if (x.is_error) { }
+    pass true;
+};
+func:reply_error_to = NIL(BusConnection->:session, InboundCallId:call, string:name, string:text) never fails { Result<NIL>:x = reply_error(session, call, string_concat("org.freedesktop.DBus.Error.", name), text); if (x.is_error) { } pass NIL; };
