@@ -3,13 +3,7 @@ mod:wp12_desktop;
 // The hub with all desktop services, for tests/desktop.py: the first number of what is said tells what to do.
 use "../src/api/graceful_degrade.npk".*;
 use "../src/api/npkbus_facade.npk".*;
-use "../src/contracts/types_errors.npk".*;
 use "../src/desktop/atspi2_bridge.npk".{AtspiPhase, atspi_phase};
-use "../src/desktop/atspi2_types_cache.npk".*;
-use "../src/desktop/desktop_events.npk".*;
-use "../src/desktop/mpris_inhibit.npk".{MprisPlayer, PlayerState, Playback, Repeat, mpris_player, player_state};
-use "../src/desktop/notifications.npk".{Notification, NotificationButton, Urgency, notification};
-use "../src/desktop/xdg_portals.npk".{Appearance, DialogKind, FileDialogDesc, FileFilter, FilterRule, file_dialog};
 use "./batch.npk".*;
 use "./pieces.npk".*;
 use "./talk.npk".*;

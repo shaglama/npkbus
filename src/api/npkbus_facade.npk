@@ -3,15 +3,19 @@ mod:npkbus_facade;
 // Everything that a desktop has for an application, behind one object: assistive technologies, settings, dialogs, notifications, media keys, input methods, and screens without a desktop. The application owns the
 // loop, the clock and the windows; the hub starts nothing and never waits.
 //     hub_open -> { hub_descriptor for epoll -> hub_dispatch_ready | hub_on_tick at hub_next_deadline_ns -> hub_poll_events until Nothing } -> hub_close
-use "../contracts/types_errors.npk".*;
+pub use "../contracts/types_errors.npk".{BusLimits, DEFAULT_BUS_LIMITS, NEVER_NS, EBusAddress, EBusAddressTooLong, EBusBadUse, EBusDisconnected, EBusNoBus, EBusPortalUnavailable, EBusSendQueueFull, EBusTooManyPending, EBusTooManyRules};
+pub use "../desktop/atspi2_types_cache.npk".*;
+pub use "../desktop/desktop_events.npk".*;
+pub use "../desktop/logind_session.npk".{INPUTS, SCREENS};
+pub use "../desktop/mpris_inhibit.npk".{KEEP_AWAKE, KEEP_LOGIN, KEEP_SCREEN, KEEP_USER, MprisPlayer, Playback, PlayerState, PlayerTrack, Repeat, mpris_player, player_state, player_track};
+pub use "../desktop/notifications.npk".{Notification, NotificationButton, Urgency, notification};
+pub use "../desktop/xdg_portals.npk".{Appearance, ColorScheme, DialogKind, FileDialogDesc, FileFilter, FilterRule, PLAIN_APPEARANCE, file_dialog};
 use "../desktop/atspi2_bridge.npk".*;
-use "../desktop/desktop_events.npk".*;
 use "../desktop/ime_bus_clients.npk".*;
-use "../desktop/logind_session.npk".*;
-use "../desktop/mpris_inhibit.npk".*;
-use "../desktop/notifications.npk".*;
-use "../desktop/xdg_portals.npk".*;
-use "../desktop/atspi2_types_cache.npk".{AtspiTreeUpdate};
+use "../desktop/logind_session.npk".{LogindSession, logind_ack_pause, logind_close, logind_on_event, logind_open, logind_release_device, logind_session, logind_switch_to, logind_take_control, logind_take_device};
+use "../desktop/mpris_inhibit.npk".{Inhibitor, end_inhibitor, inhibitor, inhibitor_on_event, let_go_of, mpris_on_event, mpris_start, mpris_stop, mpris_update, portal_changed, portal_inhibit};
+use "../desktop/notifications.npk".{Notifier, notifier, notifier_on_event, notify, withdraw};
+use "../desktop/xdg_portals.npk".{PortalClient, portal_appearance, portal_client, portal_close, portal_file_dialog, portal_on_event, portal_open_file, portal_open_uri, portal_read_setting, portal_start};
 use "../transport/address_sasl.npk".{BusKind, find_bus_address};
 use "../transport/bus_connection.npk".*;
 use "../wire/marshaler.npk".{FrameEncoder, frame_encoder};

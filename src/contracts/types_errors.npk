@@ -4,20 +4,15 @@ mod:types_errors;
 
 // --- Errors
 
-pub error:EBusWire;                     // bytes that are no message, or a body that isn't what its signature says. conn_fault says which rule was broken
 pub error:EBusBadUse;                   // the caller has asked for something that makes no sense: a name that isn't one, a body with a mistake
 pub error:EBusAddress;                  // no address in the list can be used
 pub error:EBusAddressTooLong;           // a path of more than 107 bytes
 pub error:EBusNoBus;                    // nobody listens there
-pub error:EBusAuthRejected;             // the bus doesn't believe who this is, or is another one than the address says
-pub error:EBusAuthProtocol;             // it said something else than a bus says, or took too long
 pub error:EBusTooManyPending;           // BusLimits.max_pending_calls
 pub error:EBusTooManyRules;             // BusLimits.max_match_rules, or names that are watched
 pub error:EBusSendQueueFull;            // BusLimits.max_send_queue_bytes, max_send_queue_msgs. Nothing was sent
 pub error:EBusDisconnected;             // the connection is gone
-pub error:EBusPeerGone;                 // whoever was to answer has left the bus
 pub error:EBusPortalUnavailable;        // there is no desktop portal
-pub error:EBusLogindNoSession;          // this process belongs to no session
 
 // --- Limits
 

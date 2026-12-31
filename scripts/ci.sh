@@ -42,8 +42,16 @@ if (( has_nikos )); then
 else
     step "Phase-0 seed (AT-BUS-01), without NIKOS" bash scripts/verify_seed.sh
 fi
+step "the blueprint and the code agree" python3 -B tests/check_npkbus_plan.py
 step "WP-03 to WP-06, WP-24, WP-26 the wire format, written and read (AT-BUS-02 to 06, 22)" python3 -B tests/wp05_wire.py
 step "WP-07 to WP-10, WP-17 a connection to a bus that Python plays (AT-BUS-07 to 10, 20)" python3 -B tests/wp09_connection.py
 step "WP-09 a connection to a real dbus-daemon (AT-BUS-07, 09)" python3 -B tests/wp10_daemon.py
+step "WP-11 roles, states, numbers and texts (AT-BUS-02, 11)" python3 -B tests/wp11_parts.py
+step "WP-12, WP-13 the application as assistive technologies see it (AT-BUS-11 to 13, 22)" python3 -B tests/wp12_atspi.py
+step "WP-13 the same with libatspi (AT-BUS-12)" python3 -B tests/wp13_libatspi.py
+step "WP-14 to WP-20, WP-22, WP-29 everything else that a desktop has (AT-BUS-14 to 21, 23)" python3 -B tests/wp15_services.py
+step "WP-18 the same with the real portal and IBus (AT-BUS-15, 23)" python3 -B tests/wp16_real.py
+step "WP-25 what it costs (AT-BUS-13)" python3 -B tests/wp25_bench.py
+step "WP-28 the README" python3 -B tests/wp28_readme.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

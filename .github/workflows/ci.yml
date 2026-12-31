@@ -17,7 +17,7 @@ concurrency:
 jobs:
   gates:
     name: gates ${{ matrix.part }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -43,16 +43,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/npkbus-tools
-          key: npkbus-tools-ubuntu-24.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkbus/.github/ci/**') }}
+          key: npkbus-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkbus/.github/ci/**') }}
 
       - name: Set up pinned tools
         run: bash .github/ci/setup-tools.sh "$HOME/npkbus-tools"
-
-      # The tests start a bus of their own, and let other programs look at what the library serves
-      - name: Set up dbus-daemon and gdbus
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends dbus-daemon dbus-bin libglib2.0-bin
 
       - name: Run gates
         run: |

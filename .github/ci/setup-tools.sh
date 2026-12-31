@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # .github/ci/setup-tools.sh TOOLS_DIR
 #
-# Gets every tool scripts/ci.sh needs onto a GitHub-hosted Ubuntu 24.04 runner, from the pins in
+# Gets every tool scripts/ci.sh needs onto a GitHub-hosted Ubuntu 26.04 runner, from the pins in
 # .github/ci/pins.env, and writes TOOLS_DIR/env.sh for the next step to source. Everything
 # downloaded is checked against its sha256 before use, on a cache hit too.
 #
@@ -43,7 +43,9 @@ say "${#debs[@]} LLVM packages fetched and checked"
 if [[ "${NPKBUS_CI_SKIP_APT:-0}" != "1" ]]; then
     say "installing ${#debs[@]} LLVM packages"
     sudo apt-get update -qq
-    sudo apt-get install -y -qq --no-install-recommends "${debs[@]}" >/dev/null
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --reinstall --allow-downgrades "${debs[@]}" >/dev/null
+    say "installing dbus-daemon and those who look at the library from outside: gdbus, at-spi2-core, the desktop's portal and IBus, with an X server without a screen"
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dbus-daemon dbus-bin libglib2.0-bin at-spi2-core gir1.2-atspi-2.0 python3-gi xdg-desktop-portal xdg-desktop-portal-gtk ibus xvfb x11-utils >/dev/null
     LLVM_BIN=/usr/lib/llvm-20/bin
 else
     LLVM_BIN="${LLVM_BIN:-/usr/lib/llvm-20/bin}"

@@ -13,7 +13,7 @@ use "./words.npk".{Out, out_make, put64, put_text};
 
 func:code_of = int64(Error:e) never fails {
     pick (e) {
-        (EBusWire) { pass 1i64; }, (EBusBadUse) { pass 2i64; }, (EBusAddress) { pass 3i64; }, (EBusAddressTooLong) { pass 4i64; }, (EBusNoBus) { pass 5i64; }, (EBusTooManyPending) { pass 6i64; },
+        (EBusBadUse) { pass 2i64; }, (EBusAddress) { pass 3i64; }, (EBusAddressTooLong) { pass 4i64; }, (EBusNoBus) { pass 5i64; }, (EBusTooManyPending) { pass 6i64; },
         (EBusTooManyRules) { pass 7i64; }, (EBusSendQueueFull) { pass 8i64; }, (EBusDisconnected) { pass 9i64; }, (*) { pass 99i64; }
     }
 };
