@@ -88,7 +88,7 @@ pub func:match_rule = MatchRule(string:sender, string:path, string:interface, st
 
 #[derive(Copy)]
 enum:Asked = { User; Hello; Owner; Rule; };          // who wants the answer to a call
-struct:Pending = {
+struct:PendingCall = {
     bool:used; int64:turn;                  // how often this place has been used: a number of an earlier call finds nothing
     Asked:by; int64:thing;                  // the watch or the match that it is about
     uint32:serial;
@@ -134,7 +134,7 @@ pub struct:BusConnection = {
     FrameEncoder:work;
     uint32:serial;
     // Tables. A place that is free is used again
-    List<Pending>:calls; int64:calls_open; int64:calls_to_tell;
+    List<PendingCall>:calls; int64:calls_open; int64:calls_to_tell;
     List<Watch>:watches;
     List<Match>:matches; int64:matches_open;
     List<Object>:objects; List<Interface>:interfaces;
@@ -166,7 +166,7 @@ pub func:conn_on_socket = BusConnection(int32:socket, BusAddress:a, BusLimits:li
         got: buffer_new(4096i64), got_at: 0i64, got_end: 0i64, got_fds: raw list_init::<int32>(1i64), fds_at: 0i64, m: NO_BODY, held: 0i64, matching: false, match_at: 0i64, left: limits.max_msgs_per_ready,
         out: buffer_new(4096i64), out_at: 0i64, out_end: 0i64, queue: raw list_init::<Outgoing>(16i64), queue_at: 0i64, out_fds: raw list_init::<int32>(1i64), out_fds_at: 0i64,
         work: raw frame_encoder(), serial: 0u32,
-        calls: raw list_init::<Pending>(8i64), calls_open: 0i64, calls_to_tell: 0i64, watches: raw list_init::<Watch>(4i64), matches: raw list_init::<Match>(8i64), matches_open: 0i64,
+        calls: raw list_init::<PendingCall>(8i64), calls_open: 0i64, calls_to_tell: 0i64, watches: raw list_init::<Watch>(4i64), matches: raw list_init::<Match>(8i64), matches_open: 0i64,
         objects: raw list_init::<Object>(2i64), interfaces: raw list_init::<Interface>(2i64), inbound: raw list_init::<Inbound>(4i64), inbound_open: 0i64,
         refused_replies: 0i64, unwanted_signals: 0i64, refused_calls: 0i64 };
     // The first message that a bus accepts. It is sent as soon as we are let in, and everything else after its answer
@@ -491,7 +491,7 @@ func:free_call = NIL(BusConnection->:c, int64:i) never fails {
 func:new_call = int64(BusConnection->:c) never fails {
     int64:i = 0i64;
     while (i < c.calls.count) decreases (c.calls.count - i) { if (!c.calls[i].used) { pass i; } i = i + 1i64; }
-    drop list_push(@c.calls, Pending{ used: false, turn: 0i64, by: Asked.User, thing: 0i64, serial: 0u32, until: 0i64, to: "", watch: -1i64, was: "", expired: false });
+    drop list_push(@c.calls, PendingCall{ used: false, turn: 0i64, by: Asked.User, thing: 0i64, serial: 0u32, until: 0i64, to: "", watch: -1i64, was: "", expired: false });
     pass (c.calls.count - 1i64);
 };
 // Queues a call and remembers it.
