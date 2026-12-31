@@ -175,6 +175,14 @@ pub func:conn_on_socket = BusConnection(int32:socket, BusAddress:a, BusLimits:li
     int64:hello = send_call(@c, @h, @nothing, Asked.Hello, 0i64, NEVER_NS) ?| 0i64;
     pass (move(c));
 };
+// One that is closed from the start and says nothing, for whoever only has one sometimes.
+pub func:conn_none = BusConnection() never fails {
+    BusAddress:a = BusAddress{ name: [], name_len: 0i64, abstract: false, guid: [], has_guid: false };
+    BusConnection:c = raw conn_on_socket(-1i32, a, DEFAULT_BUS_LIMITS, 0i64);
+    drop give_up(@c, CloseReason.ByOwner);
+    c.told = true;
+    pass (move(c));
+};
 pub func:conn_open = BusConnection(BusAddress:a, BusLimits:limits, int64:now_ns) {
     int32:socket = relay connect_bus_socket(a.name[0i64...a.name_len], a.abstract);
     pass (raw conn_on_socket(socket, a, limits, now_ns));

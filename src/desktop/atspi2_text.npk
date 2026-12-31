@@ -1,0 +1,182 @@
+mod:atspi2_text;
+
+// Places in a text. AT-SPI counts characters (code points), and an application counts bytes of UTF-8. And where characters, words, sentences, lines and paragraphs begin and end. Everything here takes a text
+// that is UTF-8, with places in it that begin a character.
+use "../contracts/types_errors.npk".*;
+
+fixed int64:APART = 64i64;
+// Every 64th character: where it begins.
+pub struct:TextPlaces = { List<int64>:marks; int64:characters; };
+
+func:begins = bool(uint8:c) pure never fails { pass ((c & 192u8) != 128u8); };
+pub func:places_of = TextPlaces(fixed uint8[]:t) never fails {
+    TextPlaces:p = TextPlaces{ marks: raw list_init::<int64>((t.len >> 6i64) + 1i64), characters: 0i64 };
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        if (raw begins(t[i])) { if ((n & (APART - 1i64)) == 0i64) { drop list_push(@p.marks, i); } n = n + 1i64; }
+        i = i + 1i64;
+    }
+    p.characters = n;
+    pass p;
+};
+// The byte where character `k` begins; the end for the one behind the last.
+pub func:byte_of = int64(fixed uint8[]:t, TextPlaces->:p, int64:k) never fails {
+    if (k <= 0i64) { pass 0i64; }
+    if ((k >= p.characters) || ((k >> 6i64) >= p.marks.count)) { pass t.len; }
+    int64:i = p.marks[k >> 6i64];
+    int64:left = k & (APART - 1i64);
+    while ((left > 0i64) && (i < t.len)) decreases (t.len - i) { i = raw after(t, i); left = left - 1i64; }
+    pass i;
+};
+// Which character begins at byte `at`, or has it inside.
+pub func:character_of = int64(fixed uint8[]:t, TextPlaces->:p, int64:at) never fails {
+    if (at <= 0i64) { pass 0i64; }
+    if (at >= t.len) { pass p.characters; }
+    int64:low = 0i64;
+    int64:high = p.marks.count;
+    while (high - low > 1i64) decreases (high - low) { int64:mid = (low + high) >> 1i64; if (p.marks[mid] <= at) { low = mid; } else { high = mid; } }
+    if (low >= p.marks.count) { pass 0i64; }
+    int64:n = low * APART;
+    int64:i = p.marks[low];
+    while (i < at) decreases (at - i) { i = raw after(t, i); if (i <= at) { n = n + 1i64; } }
+    pass n;
+};
+// The next place where a character begins, and the one before.
+pub func:after = int64(fixed uint8[]:t, int64:at) never fails {
+    int64:i = is (at < 0i64) : 0i64 : at + 1i64;
+    while (i < t.len) decreases (t.len - i) { if (raw begins(t[i])) { pass i; } i = i + 1i64; }
+    pass t.len;
+};
+pub func:before = int64(fixed uint8[]:t, int64:at) never fails {
+    int64:i = is (at > t.len) : t.len : at;
+    while (i > 0i64) decreases i { i = i - 1i64; if (raw begins(t[i])) { pass i; } }
+    pass 0i64;
+};
+pub func:point_at = uint32(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len)) { pass 0u32; }
+    uint32:c = t[at] => uint32;
+    if (c < 128u32) { pass c; }
+    int64:n = is (c >= 240u32) : 4i64 : (is (c >= 224u32) : 3i64 : 2i64);
+    if (n > t.len - at) { pass 0u32; }
+    c = c & (is (n == 4i64) : 7u32 : (is (n == 3i64) : 15u32 : 31u32));
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) { c = (c << 6u32) | ((t[at + i] => uint32) & 63u32); i = i + 1i64; }
+    pass c;
+};
+// Where to cut a text that is too long.
+pub func:cut_at = int64(fixed uint8[]:t, int64:most) never fails {
+    if (t.len <= most) { pass t.len; }
+    int64:i = is (most < 0i64) : 0i64 : most;
+    while ((i > 0i64) && (i < t.len)) decreases i { if (raw begins(t[i])) { pass i; } i = i - 1i64; }
+    pass 0i64;
+};
+
+// --- Parts of a text
+
+#[derive(Copy)]
+pub enum:Edge = { Character; WordStart; WordEnd; SentenceStart; SentenceEnd; LineStart; LineEnd; ParagraphStart; };
+#[derive(Copy)]
+pub struct:TextRange = { int64:from; int64:to; };
+
+func:is_space = bool(uint32:c) pure never fails { pass ((c == 32u32) || ((c >= 9u32) && (c <= 13u32)) || (c == 160u32) || (c == 12288u32) || ((c >= 8192u32) && (c <= 8202u32)) || (c == 8232u32) || (c == 8233u32)); };
+// Letters, digits, and everything beyond ASCII that is neither a space nor punctuation of every script. Scripts without spaces are one long word.
+func:is_wordy = bool(uint32:c) pure never fails {
+    if (c < 128u32) { pass (((c >= 48u32) && (c <= 57u32)) || ((c >= 65u32) && (c <= 90u32)) || ((c >= 97u32) && (c <= 122u32)) || (c == 95u32)); }
+    pass (!((raw is_space(c)) || (c == 171u32) || (c == 187u32) || ((c >= 8208u32) && (c <= 8286u32)) || ((c >= 12289u32) && (c <= 12305u32))));
+};
+func:is_apostrophe = bool(uint32:c) pure never fails { pass ((c == 39u32) || (c == 8217u32)); };
+// Whether the character at `at` is part of a word. An apostrophe is, between two others that are.
+pub func:word_at = bool(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len)) { pass false; }
+    uint32:c = raw point_at(t, at);
+    if (raw is_wordy(c)) { pass true; }
+    if ((!(raw is_apostrophe(c))) || (at == 0i64)) { pass false; }
+    pass ((raw is_wordy(raw point_at(t, raw before(t, at)))) && (raw is_wordy(raw point_at(t, raw after(t, at)))));
+};
+func:is_stop = bool(uint32:c) pure never fails { pass ((c == 46u32) || (c == 33u32) || (c == 63u32) || (c == 8230u32) || (c == 12290u32) || (c == 65281u32) || (c == 65311u32)); };
+func:is_closing = bool(uint32:c) pure never fails { pass ((c == 34u32) || (c == 39u32) || (c == 41u32) || (c == 93u32) || (c == 8217u32) || (c == 8221u32) || (c == 187u32)); };
+// Whether a sentence ends before `at`, if there is a space at it: with a full stop and what closes behind it.
+pub func:stops_before = bool(fixed uint8[]:t, int64:at) never fails {
+    int64:i = at;
+    while (i > 0i64) decreases i {
+        int64:k = raw before(t, i);
+        uint32:c = raw point_at(t, k);
+        if (raw is_stop(c)) { pass true; }
+        if ((!(raw is_closing(c))) || (k >= i)) { pass false; }
+        i = k;
+    }
+    pass false;
+};
+// Whether something of this kind begins or ends right before byte `at`. The start and the end of a text are edges of everything.
+pub func:is_edge = bool(fixed uint8[]:t, List<int64>->:lines, Edge:kind, int64:at) never fails {
+    if ((at <= 0i64) || (at >= t.len)) { pass true; }
+    int64:last = raw before(t, at);
+    pick (kind) {
+        (Edge.Character) { pass true; },
+        (Edge.WordStart) { pass ((raw word_at(t, at)) && (!(raw word_at(t, last)))); },
+        (Edge.WordEnd) { pass ((!(raw word_at(t, at))) && (raw word_at(t, last))); },
+        (Edge.SentenceStart) {
+            if ((raw is_space(raw point_at(t, at))) || (!(raw is_space(raw point_at(t, last))))) { pass false; }
+            // Back over the spaces, to a line's end or to what is before them
+            int64:i = at;
+            while (i > 0i64) decreases i {
+                int64:k = raw before(t, i);
+                uint32:c = raw point_at(t, k);
+                if (c == 10u32) { pass true; }
+                if (!(raw is_space(c))) { pass (raw stops_before(t, i)); }
+                if (k >= i) { pass false; }
+                i = k;
+            }
+            pass false;
+        },
+        (Edge.SentenceEnd) {
+            if (t[at] == 10u8) { pass (!(raw is_space(raw point_at(t, last)))); }
+            pass ((raw is_space(raw point_at(t, at))) && (raw stops_before(t, at)));
+        },
+        (Edge.LineStart) { pass (is ((<-lines).count == 0i64) : t[last] == 10u8 : (raw is_among(lines, at))); },
+        (Edge.LineEnd) {
+            if ((<-lines).count == 0i64) { pass (t[at] == 10u8); }
+            // A line that was broken has no character at its end
+            if (t[at] == 10u8) { pass (raw is_among(lines, at + 1i64)); }
+            pass ((raw is_among(lines, at)) && (t[last] != 10u8));
+        },
+        (Edge.ParagraphStart) { pass (t[last] == 10u8); }
+    }
+};
+func:is_among = bool(List<int64>->:sorted, int64:v) never fails {
+    int64:low = 0i64;
+    int64:high = (<-sorted).count;
+    while (low < high) decreases (high - low) {
+        int64:mid = (low + high) >> 1i64;
+        if ((<-sorted)[mid] == v) { pass true; }
+        if ((<-sorted)[mid] < v) { low = mid + 1i64; } else { high = mid; }
+    }
+    pass false;
+};
+func:next_edge = int64(fixed uint8[]:t, List<int64>->:lines, Edge:kind, int64:at) never fails {
+    int64:i = at;
+    while (i < t.len) decreases (t.len - i) { i = raw after(t, i); if (raw is_edge(t, lines, kind, i)) { pass i; } }
+    pass t.len;
+};
+func:edge_before = int64(fixed uint8[]:t, List<int64>->:lines, Edge:kind, int64:at) never fails {
+    int64:i = is (at > t.len) : t.len : at;
+    while (i > 0i64) decreases i { int64:k = raw before(t, i); if (k >= i) { pass 0i64; } i = k; if (raw is_edge(t, lines, kind, i)) { pass i; } }
+    pass 0i64;
+};
+// The part that byte `at` is in, or with `which` -1 the one before it and with 1 the one behind it. The end of a text belongs to its last part, but for a line that is empty.
+pub func:part_at = TextRange(fixed uint8[]:t, List<int64>->:lines, Edge:kind, int64:at, int64:which) never fails {
+    int64:p = is (at < 0i64) : 0i64 : (is (at > t.len) : t.len : at);
+    int64:from = p;
+    int64:to = t.len;
+    bool:empty_line = false;
+    if ((p == t.len) && (p > 0i64)) { empty_line = (((kind == Edge.LineStart) || (kind == Edge.LineEnd) || (kind == Edge.ParagraphStart)) && (t[p - 1i64] == 10u8)); }
+    if (p == t.len) { if ((!empty_line) && (kind != Edge.Character)) { from = raw edge_before(t, lines, kind, p); } }
+    else {
+        if (!(raw is_edge(t, lines, kind, p))) { from = raw edge_before(t, lines, kind, p); }
+        to = raw next_edge(t, lines, kind, p);
+    }
+    if (which < 0i64) { pass (is (from == 0i64) : TextRange{ from: 0i64, to: 0i64 } : TextRange{ from: raw edge_before(t, lines, kind, from), to: from }); }
+    if (which > 0i64) { pass (is (to >= t.len) : TextRange{ from: t.len, to: t.len } : TextRange{ from: to, to: raw next_edge(t, lines, kind, to) }); }
+    pass TextRange{ from: from, to: to };
+};

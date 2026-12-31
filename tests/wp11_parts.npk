@@ -1,0 +1,102 @@
+mod:wp11_parts;
+
+// Pieces that the desktop services are made of, for tests/wp11_parts.py: what is first in a case says which.
+use "../src/contracts/types_errors.npk".*;
+use "../src/desktop/atspi2_text.npk".*;
+use "../src/desktop/atspi2_types_cache.npk".*;
+use "../src/wire/doubles.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".{get64};
+
+func:edge = Edge(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass Edge.Character; }, (1i64) { pass Edge.WordStart; }, (2i64) { pass Edge.WordEnd; }, (3i64) { pass Edge.SentenceStart; }, (4i64) { pass Edge.SentenceEnd; }, (5i64) { pass Edge.LineStart; },
+        (6i64) { pass Edge.LineEnd; }, (*) { pass Edge.ParagraphStart; }
+    }
+};
+
+func:run_case = NIL(int64:what, int64[6]:n, fixed uint8[]:b) never fails {
+    fixed uint8[]:none = b[0i64...0i64];
+    pick (what) {
+        (1i64) { drop answer((raw double_of(n[0i64])) =>! int64, raw millionths_of(n[1i64] =>! uint64), 0i64, 0i64, none); },
+        // The line starts are in front of the text, and then every place of it
+        (2i64) {
+            List<int64>:lines = raw list_init::<int64>(4i64);
+            int64:i = 0i64;
+            while (i < n[0i64]) decreases (n[0i64] - i) { drop list_push(@lines, raw get64(b, 8i64 * i)); i = i + 1i64; }
+            fixed uint8[]:t = b[(8i64 * n[0i64])...b.len];
+            TextPlaces:p = raw places_of(t);
+            TextRange:r = raw part_at(t, @lines, raw edge(n[1i64]), raw byte_of(t, @p, n[2i64]), n[3i64]);
+            drop answer(raw character_of(t, @p, r.from), raw character_of(t, @p, r.to), p.characters, (raw point_at(t, raw byte_of(t, @p, n[2i64]))) => int64, none);
+        },
+        (3i64) { TextPlaces:p = raw places_of(b); int64:at = raw byte_of(b, @p, n[0i64]); drop answer(at, raw character_of(b, @p, n[1i64]), raw cut_at(b, n[1i64]), p.characters, none); },
+        (4i64) { string:face = raw face_name(n[1i64]); drop answer(0i64, 0i64, 0i64, 0i64, is (n[0i64] == 0i64) : (raw state_name(n[1i64])) : string_bytes(face)); },
+        (5i64) { string:m = raw face_members(n[0i64]); drop answer(0i64, 0i64, 0i64, 0i64, string_bytes(m)); },
+        (6i64) {
+            AtspiRole[6]:some = [AtspiRole.Invalid, AtspiRole.Button, AtspiRole.Application, AtspiRole.Entry, AtspiRole.TableCell, AtspiRole.Switch];
+            drop answer(some[n[0i64]] =>! int64, 0i64, 0i64, 0i64, raw role_name(some[n[0i64]]));
+        },
+        (*) { }
+    }
+    pass NIL;
+};
+
+// Any number and any 64 bits, and any 48 bytes as a text with any places.
+pub func:prove_numbers = int32() never fails {
+    uint64:bits = raw double_of(raw veil_any(5i64));
+    int64:back = raw millionths_of((raw veil_any(77i64)) =>! uint64);
+    if ((bits == 1u64) && (back == 1i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:prove_text = int32() never fails {
+    uint8[48]:b = [];
+    drop veil_bytes(b[0i64...48i64]);
+    fixed uint8[]:t = b[0i64...(raw veil_int(9i64, 0i64, 48i64))];
+    int64:at = raw veil_int(3i64, -2i64, 50i64);
+    uint32:c = raw point_at(t, at);
+    int64:n = raw after(t, at);
+    int64:m = raw before(t, at);
+    int64:cut = raw cut_at(t, at);
+    if ((n < 0i64) || (n > t.len) || (m < 0i64) || (cut < 0i64) || (cut > t.len)) { pass 1i32; }
+    if ((raw word_at(t, at)) && (raw stops_before(t, raw veil_int(3i64, 0i64, 48i64))) && (c == 0u32)) { pass 2i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) {
+        if ((raw prove_numbers()) != 0i32) { exit 7i32; }
+        exit (raw prove_text());
+    }
+    int64:what = raw number(raw arg(argv, 1i64));
+    FileBytes:read = raw load_file(raw arg(argv, 2i64));
+    fixed uint8[]:file = read.bytes[0i64...read.bytes.len];
+    int64:at = 0i64;
+    while (at < file.len) unbounded {
+        Case:c = raw case_at(file, at);
+        drop run_case(what, c.n, file[c.from...c.to]);
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

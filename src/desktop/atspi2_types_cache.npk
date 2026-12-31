@@ -1,0 +1,231 @@
+mod:atspi2_types_cache;
+
+// What an application tells about itself for assistive technologies, and what those ask for: AT-SPI2 as at-spi2-core 2.60.4 has it. The numbers of roles, states and relations are that version's (atspi-constants.h),
+// and the names and signatures of members are those that its bridge for GTK answers with (libatk-bridge); tests/vectors/atspi.json has both as they were read from the running libraries.
+use "../contracts/types_errors.npk".*;
+use "../wire/introspect_xml_gen.npk".*;
+use "../wire/marshaler.npk".*;
+
+// --- What something is, and how it is right now
+
+#[derive(Copy)]
+pub enum:AtspiRole = {
+    Invalid; AcceleratorLabel; Alert; Animation; Arrow; Calendar; Canvas; CheckBox; CheckMenuItem; ColorChooser; ColumnHeader; ComboBox; DateEditor; DesktopIcon; DesktopFrame; Dial; Dialog;
+    DirectoryPane; DrawingArea; FileChooser; Filler; FocusTraversable; FontChooser; Frame; GlassPane; HtmlContainer; Icon; Image; InternalFrame; Label; LayeredPane; List; ListItem; Menu; MenuBar;
+    MenuItem; OptionPane; PageTab; PageTabList; Panel; PasswordText; PopupMenu; ProgressBar; Button; RadioButton; RadioMenuItem; RootPane; RowHeader; ScrollBar; ScrollPane; Separator; Slider;
+    SpinButton; SplitPane; StatusBar; Table; TableCell; TableColumnHeader; TableRowHeader; TearoffMenuItem; Terminal; Text; ToggleButton; ToolBar; ToolTip; Tree; TreeTable; Unknown; Viewport; Window;
+    Extended; Header; Footer; Paragraph; Ruler; Application; Autocomplete; Editbar; Embedded; Entry; Chart; Caption; DocumentFrame; Heading; Page; Section; RedundantObject; Form; Link;
+    InputMethodWindow; TableRow; TreeItem; DocumentSpreadsheet; DocumentPresentation; DocumentText; DocumentWeb; DocumentEmail; Comment; ListBox; Grouping; ImageMap; Notification; InfoBar; LevelBar;
+    TitleBar; BlockQuote; Audio; Video; Definition; Article; Landmark; Log; Marquee; Math; Rating; Timer; Static; MathFraction; MathRoot; Subscript; Superscript; DescriptionList; DescriptionTerm;
+    DescriptionValue; Footnote; ContentDeletion; ContentInsertion; Mark; Suggestion; PushButtonMenu; Switch;
+};
+// The names that go with the numbers, as assistive technologies know them.
+fixed string:ROLE_NAMES = "invalid\naccelerator label\nalert\nanimation\narrow\ncalendar\ncanvas\ncheck box\ncheck menu item\ncolor chooser\ncolumn header\ncombo box\ndate editor\ndesktop icon\ndesktop frame\ndial\ndialog\ndirectory pane\ndrawing area\nfile chooser\nfiller\nfocus traversable\nfont chooser\nframe\nglass pane\nhtml container\nicon\nimage\ninternal frame\nlabel\nlayered pane\nlist\nlist item\nmenu\nmenu bar\nmenu item\noption pane\npage tab\npage tab list\npanel\npassword text\npopup menu\nprogress bar\nbutton\nradio button\nradio menu item\nroot pane\nrow header\nscroll bar\nscroll pane\nseparator\nslider\nspin button\nsplit pane\nstatus bar\ntable\ntable cell\ntable column header\ntable row header\ntearoff menu item\nterminal\ntext\ntoggle button\ntool bar\ntool tip\ntree\ntree table\nunknown\nviewport\nwindow\nextended\nheader\nfooter\nparagraph\nruler\napplication\nautocomplete\neditbar\nembedded\nentry\nchart\ncaption\ndocument frame\nheading\npage\nsection\nredundant object\nform\nlink\ninput method window\ntable row\ntree item\ndocument spreadsheet\ndocument presentation\ndocument text\ndocument web\ndocument email\ncomment\nlist box\ngrouping\nimage map\nnotification\ninfo bar\nlevel bar\ntitle bar\nblock quote\naudio\nvideo\ndefinition\narticle\nlandmark\nlog\nmarquee\nmath\nrating\ntimer\nstatic\nmath fraction\nmath root\nsubscript\nsuperscript\ndescription list\ndescription term\ndescription value\nfootnote\ncontent deletion\ncontent insertion\nmark\nsuggestion\npush button menu\nswitch";
+
+// Its number is that of a bit. Those that change what somebody hears: Focused, Checked, Expanded, Selected, Sensitive (it can be used), Showing (it is on the screen), Visible (it would be, if it were scrolled to).
+#[derive(Copy)]
+pub enum:AtspiState = {
+    Invalid; Active; Armed; Busy; Checked; Collapsed; Defunct; Editable; Enabled; Expandable; Expanded; Focusable; Focused; HasTooltip; Horizontal; Iconified; Modal; MultiLine; Multiselectable;
+    Opaque; Pressed; Resizable; Selectable; Selected; Sensitive; Showing; SingleLine; Stale; Transient; Vertical; Visible; ManagesDescendants; Indeterminate; Required; Truncated; Animated;
+    InvalidEntry; SupportsAutocompletion; SelectableText; IsDefault; Visited; Checkable; HasPopup; ReadOnly;
+};
+fixed string:STATE_NAMES = "invalid\nactive\narmed\nbusy\nchecked\ncollapsed\ndefunct\neditable\nenabled\nexpandable\nexpanded\nfocusable\nfocused\nhas-tooltip\nhorizontal\niconified\nmodal\nmulti-line\nmultiselectable\nopaque\npressed\nresizable\nselectable\nselected\nsensitive\nshowing\nsingle-line\nstale\ntransient\nvertical\nvisible\nmanages-descendants\nindeterminate\nrequired\ntruncated\nanimated\ninvalid-entry\nsupports-autocompletion\nselectable-text\nis-default\nvisited\ncheckable\nhas-popup\nread-only";
+
+#[derive(Copy)]
+pub enum:AtspiRelationType = {
+    Null; LabelFor; LabelledBy; ControllerFor; ControlledBy; MemberOf; TooltipFor; NodeChildOf; NodeParentOf; Extended; FlowsTo; FlowsFrom; SubwindowOf; Embeds; EmbeddedBy; PopupFor; ParentWindowOf;
+    DescriptionFor; DescribedBy; Details; DetailsFor; ErrorMessage; ErrorFor;
+};
+
+pub func:state_bit = uint64(AtspiState:s) pure never fails { pass (1u64 << ((s =>! int64) =>! uint64)); };
+pub func:has_state = bool(uint64:states, AtspiState:s) pure never fails { pass ((states & (raw state_bit(s))) != 0u64); };
+func:line_of = fixed uint8[](string:names, int64:k) never fails {
+    fixed uint8[]:t = string_bytes(names);
+    int64:left = k;
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        if (t[i] == 10u8) { if (left == 0i64) { pass (raw span_of(t, Span{ at: from, len: i - from })); } left = left - 1i64; from = i + 1i64; }
+        i = i + 1i64;
+    }
+    pass (is (left == 0i64) : (raw span_of(t, Span{ at: from, len: t.len - from })) : t[0i64...0i64]);
+};
+pub func:role_name = fixed uint8[](AtspiRole:r) never fails { pass (raw line_of(ROLE_NAMES, r =>! int64)); };
+pub func:state_name = fixed uint8[](int64:bit) never fails { pass (raw line_of(STATE_NAMES, bit)); };          // as StateChanged has it: focused, read-only
+
+// --- What can be asked for
+
+// Interfaces, in the order in which something names them. Bit k of AtspiNodeDesc.can is for number k. Everything has Accessible and Component.
+pub fixed int64:FACE_ACCESSIBLE = 0i64;
+pub fixed int64:FACE_APPLICATION = 1i64;            // of the application itself
+pub fixed int64:FACE_COMPONENT = 2i64;
+pub fixed int64:FACE_ACTION = 3i64;
+pub fixed int64:FACE_TEXT = 4i64;
+pub fixed int64:FACE_EDITABLE_TEXT = 5i64;
+pub fixed int64:FACE_VALUE = 6i64;
+pub fixed int64:FACE_SELECTION = 7i64;
+pub fixed int64:FACE_TABLE = 8i64;
+pub fixed int64:FACE_TABLE_CELL = 9i64;
+pub fixed int64:FACE_CACHE = 10i64;                 // of /org/a11y/atspi/cache
+pub fixed int64:FACES = 11i64;
+
+pub fixed int64:CAN_ACTION = 8i64;
+pub fixed int64:CAN_TEXT = 16i64;
+pub fixed int64:CAN_EDIT_TEXT = 32i64;              // with CAN_TEXT
+pub fixed int64:CAN_VALUE = 64i64;
+pub fixed int64:CAN_SELECT = 128i64;                // some of its children, those with Selectable
+pub fixed int64:CAN_TABLE = 256i64;
+pub fixed int64:CAN_CELL = 512i64;                  // it is one of a table
+
+pub func:face_name = string(int64:face) never fails {
+    pick (face) {
+        (0i64) { pass "org.a11y.atspi.Accessible"; },         (1i64) { pass "org.a11y.atspi.Application"; },         (2i64) { pass "org.a11y.atspi.Component"; },
+        (3i64) { pass "org.a11y.atspi.Action"; },         (4i64) { pass "org.a11y.atspi.Text"; },         (5i64) { pass "org.a11y.atspi.EditableText"; },
+        (6i64) { pass "org.a11y.atspi.Value"; },         (7i64) { pass "org.a11y.atspi.Selection"; },         (8i64) { pass "org.a11y.atspi.Table"; },
+        (9i64) { pass "org.a11y.atspi.TableCell"; },         (10i64) { pass "org.a11y.atspi.Cache"; },
+        (*) { pass ""; }
+    }
+};
+// As introspect_xml_gen has it.
+pub func:face_members = string(int64:face) never fails {
+    pick (face) {
+        (0i64) {
+            pass "p version|u|read\np Name|s|read\np Description|s|read\np Parent|(so)|read\np ChildCount|i|read\np Locale|s|read\np AccessibleId|s|read\np HelpText|s|read\nm GetChildAtIndex|index:i|result:(so)\nm GetChildren||result:a(so)\nm GetIndexInParent||result:i\nm GetRelationSet||result:a(ua(so))\nm GetRole||result:u\nm GetRoleName||result:s\nm GetLocalizedRoleName||result:s\nm GetState||result:au\nm GetAttributes||result:a{ss}\nm GetApplication||result:(so)\nm GetInterfaces||result:as";
+        },
+        (1i64) {
+            pass "p ToolkitName|s|read\np Version|s|read\np ToolkitVersion|s|read\np AtspiVersion|s|read\np InterfaceVersion|u|read\np Id|i|readwrite\nm GetLocale|lctype:u|result:s\nm GetApplicationBusAddress||result:s";
+        },
+        (2i64) {
+            pass "p version|u|read\nm Contains|x:i,y:i,coord_type:u|result:b\nm GetAccessibleAtPoint|x:i,y:i,coord_type:u|result:(so)\nm GetExtents|coord_type:u|result:(iiii)\nm GetPosition|coord_type:u|x:i,y:i\nm GetSize||width:i,height:i\nm GetLayer||result:u\nm GetMDIZOrder||result:n\nm GrabFocus||result:b\nm GetAlpha||result:d\nm SetExtents|x:i,y:i,width:i,height:i,coord_type:u|result:b\nm SetPosition|x:i,y:i,coord_type:u|result:b\nm SetSize|width:i,height:i|result:b\nm ScrollTo|type:u|result:b\nm ScrollToPoint|coord_type:u,x:i,y:i|result:b";
+        },
+        (3i64) {
+            pass "p version|u|read\np NActions|i|read\nm GetDescription|index:i|result:s\nm GetName|index:i|result:s\nm GetLocalizedName|index:i|result:s\nm GetKeyBinding|index:i|result:s\nm GetActions||result:a(sss)\nm DoAction|index:i|result:b";
+        },
+        (4i64) {
+            pass "p version|u|read\np CharacterCount|i|read\np CaretOffset|i|read\nm GetStringAtOffset|offset:i,granularity:u|result:s,startOffset:i,endOffset:i\nm GetText|startOffset:i,endOffset:i|result:s\nm SetCaretOffset|offset:i|result:b\nm GetTextBeforeOffset|offset:i,type:u|result:s,startOffset:i,endOffset:i\nm GetTextAtOffset|offset:i,type:u|result:s,startOffset:i,endOffset:i\nm GetTextAfterOffset|offset:i,type:u|result:s,startOffset:i,endOffset:i\nm GetCharacterAtOffset|offset:i|result:i\nm GetAttributeValue|offset:i,attributeName:s|result:s\nm GetAttributes|offset:i|result:a{ss},startOffset:i,endOffset:i\nm GetDefaultAttributes||result:a{ss}\nm GetCharacterExtents|offset:i,coordType:u|x:i,y:i,width:i,height:i\nm GetOffsetAtPoint|x:i,y:i,coordType:u|result:i\nm GetNSelections||result:i\nm GetSelection|selectionNum:i|startOffset:i,endOffset:i\nm AddSelection|startOffset:i,endOffset:i|result:b\nm RemoveSelection|selectionNum:i|result:b\nm SetSelection|selectionNum:i,startOffset:i,endOffset:i|result:b\nm GetRangeExtents|startOffset:i,endOffset:i,coordType:u|x:i,y:i,width:i,height:i\nm GetBoundedRanges|x:i,y:i,width:i,height:i,coordType:u,xClipType:u,yClipType:u|result:a(iisv)\nm GetAttributeRun|offset:i,includeDefaults:b|result:a{ss},startOffset:i,endOffset:i\nm GetDefaultAttributeSet||result:a{ss}\nm ScrollSubstringTo|startOffset:i,endOffset:i,type:u|result:b\nm ScrollSubstringToPoint|startOffset:i,endOffset:i,coordType:u,x:i,y:i|result:b";
+        },
+        (5i64) {
+            pass "p version|u|read\nm SetTextContents|newContents:s|result:b\nm InsertText|position:i,text:s,length:i|result:b\nm CopyText|startPos:i,endPos:i|\nm CutText|startPos:i,endPos:i|result:b\nm DeleteText|startPos:i,endPos:i|result:b\nm PasteText|position:i|result:b";
+        },
+        (6i64) {
+            pass "p version|u|read\np MinimumValue|d|read\np MaximumValue|d|read\np MinimumIncrement|d|read\np CurrentValue|d|readwrite\np Text|s|read";
+        },
+        (7i64) {
+            pass "p version|u|read\np NSelectedChildren|i|read\nm GetSelectedChild|selectedChildIndex:i|result:(so)\nm SelectChild|childIndex:i|result:b\nm DeselectSelectedChild|selectedChildIndex:i|result:b\nm IsChildSelected|childIndex:i|result:b\nm SelectAll||result:b\nm ClearSelection||result:b\nm DeselectChild|childIndex:i|result:b";
+        },
+        (8i64) {
+            pass "p version|u|read\np NRows|i|read\np NColumns|i|read\np Caption|(so)|read\np Summary|(so)|read\np NSelectedRows|i|read\np NSelectedColumns|i|read\nm GetAccessibleAt|row:i,column:i|result:(so)\nm GetIndexAt|row:i,column:i|result:i\nm GetRowAtIndex|index:i|result:i\nm GetColumnAtIndex|index:i|result:i\nm GetRowDescription|row:i|result:s\nm GetColumnDescription|column:i|result:s\nm GetRowExtentAt|row:i,column:i|result:i\nm GetColumnExtentAt|row:i,column:i|result:i\nm GetRowHeader|row:i|result:(so)\nm GetColumnHeader|column:i|result:(so)\nm GetSelectedRows||result:ai\nm GetSelectedColumns||result:ai\nm IsRowSelected|row:i|result:b\nm IsColumnSelected|column:i|result:b\nm IsSelected|row:i,column:i|result:b\nm AddRowSelection|row:i|result:b\nm AddColumnSelection|column:i|result:b\nm RemoveRowSelection|row:i|result:b\nm RemoveColumnSelection|column:i|result:b\nm GetRowColumnExtentsAtIndex|index:i|result:b,row:i,col:i,row_extents:i,col_extents:i,is_selected:b";
+        },
+        (9i64) {
+            pass "p version|u|read\np ColumnSpan|i|read\np Position|(ii)|read\np RowSpan|i|read\np Table|(so)|read\nm GetRowColumnSpan||result:b,row:i,col:i,row_extents:i,col_extents:i\nm GetColumnHeaderCells||result:a(so)\nm GetRowHeaderCells||result:a(so)";
+        },
+        (10i64) {
+            pass "p version|u|read\nm GetItems||nodes:a((so)(so)(so)iiassusau)\ns AddAccessible|nodeAdded:((so)(so)(so)iiassusau)\ns RemoveAccessible|nodeRemoved:(so)";
+        },
+        (*) { pass ""; }
+    }
+};
+
+// Where to something has to be scrolled
+#[derive(Copy)]
+pub enum:AtspiScroll = { TopLeft; BottomRight; TopEdge; BottomEdge; LeftEdge; RightEdge; Anywhere; };
+
+// --- One thing on the screen, as the application describes it. Places in texts are bytes of UTF-8 here, and lengths are logical pixels of the surface
+
+#[derive(Copy)]
+pub struct:AtspiRect = { int64:x; int64:y; int64:w; int64:h; };
+pub fixed AtspiRect:NO_RECT = AtspiRect{ x: 0i64, y: 0i64, w: 0i64, h: 0i64 };
+
+pub struct:AtspiAction = { string:name; string:description; string:key; };          // like click, "Opens the file", <Control>o
+pub struct:AtspiAttribute = { string:key; string:value; };                          // like level=2, posinset=3, setsize=17: how deep something is in a tree, and which one of how many
+#[derive(Copy)]
+pub struct:AtspiRelation = { AtspiRelationType:type; int64:target; };
+
+pub struct:AtspiValue = {
+    int64:least; int64:most; int64:step; int64:now;         // millionths
+    string:text;                                            // what is shown for it, like 50 %
+};
+pub struct:AtspiText = {
+    string:content;                 // at most BusLimits.max_text_bytes: of a long document some lines around the caret. More is cut off
+    List<int64>:lines;              // where lines begin on the screen, the first at 0. Without any, a line ends with its \n
+    int64:caret;
+    int64:selected_from; int64:selected_to;     // the same when nothing is selected
+    AtspiRect:caret_box;            // in the window, like all others
+    List<AtspiRect>:line_boxes;     // one for each line, or none
+};
+#[derive(Copy)]
+pub struct:AtspiTable = { int64:rows; int64:columns; };             // of all, though only some of the cells are there
+#[derive(Copy)]
+pub struct:AtspiCell = { int64:row; int64:column; int64:row_span; int64:column_span; };         // of the table above it, from 0 on
+
+pub struct:AtspiNodeDesc = {
+    int64:id;                       // above 0, the same as long as it is there, and never used for something else
+    int64:parent;                   // 0 for a window
+    List<int64>:children;           // in their order
+    AtspiRole:role;
+    uint64:states;                  // state_bit of each
+    string:name; string:description;
+    string:help; string:identifier;             // a longer explanation, and a name for tests that stays the same in every language
+    int64:can;                      // CAN_...
+    AtspiRect:bounds;               // in its window; of a window its size
+    int64:window;                   // the node of the window that it is in, its own for a window
+    bool:on_screen; int64:screen_x; int64:screen_y;         // of a window: where it is on the screen, if anybody can know that. On Wayland nobody can
+    int64:active;                   // of something with ManagesDescendants: which of those below it the keyboard is at, or 0
+    List<AtspiAction>:actions;
+    List<AtspiAttribute>:attributes;
+    List<AtspiRelation>:relations;
+    AtspiValue:value;
+    AtspiText:text;
+    AtspiTable:table;
+    AtspiCell:cell;
+};
+pub func:no_text = AtspiText() never fails {
+    pass AtspiText{ content: "", lines: raw list_init::<int64>(0i64), caret: 0i64, selected_from: 0i64, selected_to: 0i64, caret_box: NO_RECT, line_boxes: raw list_init::<AtspiRect>(0i64) };
+};
+pub func:node_desc = AtspiNodeDesc(int64:id, int64:parent, AtspiRole:role, string:name) never fails {
+    pass AtspiNodeDesc{ id: id, parent: parent, children: raw list_init::<int64>(0i64), role: role, states: 0u64, name: string_concat(name, ""), description: "", help: "", identifier: "", can: 0i64, bounds: NO_RECT,
+                        window: 0i64, on_screen: false, screen_x: 0i64, screen_y: 0i64, active: 0i64, actions: raw list_init::<AtspiAction>(0i64), attributes: raw list_init::<AtspiAttribute>(0i64),
+                        relations: raw list_init::<AtspiRelation>(0i64), value: AtspiValue{ least: 0i64, most: 0i64, step: 0i64, now: 0i64, text: "" }, text: raw no_text(), table: AtspiTable{ rows: 0i64, columns: 0i64 },
+                        cell: AtspiCell{ row: 0i64, column: 0i64, row_span: 1i64, column_span: 1i64 } };
+};
+
+// What has changed since the last time. A node that is new or in which anything is different comes whole; its children and its parent have to say the same of each other when all are in.
+#[derive(Copy)]
+pub enum:AtspiWindowNews = { Created; Closed; Activated; Deactivated; Minimized; Maximized; Restored; };
+#[derive(Copy)]
+pub struct:AtspiWindowChange = { int64:window; AtspiWindowNews:news; };
+pub struct:AtspiAnnouncement = { int64:node; string:text; bool:urgent; };           // something to be said now; `urgent` cuts off what is being said
+pub struct:AtspiTreeUpdate = {
+    bool:whole;                                 // these are all, and whatever isn't among them is gone
+    List<AtspiNodeDesc>:nodes;
+    List<int64>:removed;                        // with everything below them
+    int64:focus;                                // where the keyboard is: 0 for nowhere
+    List<AtspiWindowChange>:windows;
+    List<AtspiAnnouncement>:announcements;
+};
+pub func:tree_update = AtspiTreeUpdate(bool:whole, int64:focus) never fails {
+    pass AtspiTreeUpdate{ whole: whole, nodes: raw list_init::<AtspiNodeDesc>(8i64), removed: raw list_init::<int64>(0i64), focus: focus, windows: raw list_init::<AtspiWindowChange>(0i64),
+                          announcements: raw list_init::<AtspiAnnouncement>(0i64) };
+};
+
+// --- What an assistive technology wants done. It has been told yes, and hears by the next update what came of it
+
+#[derive(Copy)]
+pub enum:AtspiRequest = {
+    None;
+    DoAction;           // `a`: which
+    GrabFocus;
+    ScrollTo;           // `a`: an AtspiScroll, as a number. With a text `b` is a place in it, else -1
+    SetCaret;           // `a`: before which byte
+    SetSelection;       // `a` to `b`, the same for none
+    SetText;            // all of it is `text` now
+    InsertText;         // `text` before byte `a`
+    CopyText;           // bytes `a` to `b`
+    CutText; DeleteText;
+    PasteText;          // before byte `a`
+    SetValue;           // `a`: millionths
+    SelectChild;        // `a`: the child's node
+    DeselectChild;
+    SelectAll; DeselectAll;
+    SelectRow; DeselectRow;         // `a`: which row of a table
+};

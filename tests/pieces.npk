@@ -1,0 +1,21 @@
+mod:pieces;
+
+// Reading what tests/player.py's `pack` has written: numbers of 8 bytes, and texts with their length in front.
+use "./words.npk".{get64, Out, put64, put_text};
+
+pub struct:In = { int64:at; };
+pub func:number_in = int64(fixed uint8[]:b, In->:i) never fails {
+    if ((i.at < 0i64) || (i.at > b.len - 8i64)) { i.at = b.len; pass 0i64; }
+    int64:v = raw get64(b, i.at);
+    i.at = i.at + 8i64;
+    pass v;
+};
+pub func:bytes_in = fixed uint8[](fixed uint8[]:b, In->:i) never fails {
+    int64:n = raw number_in(b, i);
+    if ((n < 0i64) || (n > b.len - i.at)) { i.at = b.len; pass b[0i64...0i64]; }
+    int64:from = i.at;
+    i.at = from + n;
+    pass b[from...(from + n)];
+};
+pub func:text_in = string(fixed uint8[]:b, In->:i) never fails { fixed uint8[]:t = raw bytes_in(b, i); pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+pub func:put_sized = NIL(Out->:o, fixed uint8[]:t) never fails { drop put64(o, t.len); drop put_text(o, t); pass NIL; };

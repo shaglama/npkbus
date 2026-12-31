@@ -36,6 +36,20 @@ pub func:find_member = MemberAt(string:members, uint8:kind, fixed uint8[]:name) 
     pass NO_MEMBER;
 };
 
+// The name of property number `k`, as a part of the text; empty after the last.
+pub func:property_at = Span(string:members, int64:k) never fails {
+    fixed uint8[]:t = string_bytes(members);
+    int64:left = k;
+    int64:at = 0i64;
+    while (at < t.len) unbounded {
+        int64:line = raw part_end(t, at, 10u8);
+        int64:first = raw part_end(t, at, 124u8);
+        if ((t[at] == 112u8) && (first < line) && (first > at + 2i64)) { if (left == 0i64) { pass Span{ at: at + 2i64, len: first - at - 2i64 }; } left = left - 1i64; }
+        at = line + 1i64;
+    }
+    pass NO_SPAN;
+};
+
 // Whether a list of name:type, as it stands in the text, has this signature.
 pub func:list_has_signature = bool(string:members, Span:list, fixed uint8[]:signature) never fails {
     fixed uint8[]:t = raw span_of(string_bytes(members), list);

@@ -1,0 +1,53 @@
+mod:doubles;
+
+// Numbers of type `d` without floating point: millionths, in and out of the 64 bits that go over the wire. 1.5 is 1500000. What is written is the double that is nearest to the decimal number, so that 0.1
+// arrives as everybody else's 0.1.
+
+pub fixed int64:MILLION = 1000000i64;
+pub fixed int64:NOT_A_NUMBER = -9223372036854775807i64;          // what comes of a NaN
+
+pub func:double_of = uint64(int64:millionths) pure never fails {
+    if (millionths == 0i64) { pass 0u64; }
+    bool:minus = (millionths < 0i64);
+    uint64:m = is (minus) : 0u64 -% (millionths =>! uint64) : millionths =>! uint64;
+    // The quotient with 80 bits behind the point, in two steps
+    uint64:whole = m / 1000000u64;
+    uint64:rest = m % 1000000u64;
+    uint64:first = (rest << 40u64) / 1000000u64;
+    rest = (rest << 40u64) % 1000000u64;
+    uint64:second = (rest << 40u64) / 1000000u64;
+    rest = (rest << 40u64) % 1000000u64;
+    uint128:q = ((whole => uint128) << 80u128) | ((first => uint128) << 40u128) | (second => uint128);
+    // Its highest bit, and the 53 from there on, rounded to even
+    int64:top = 127i64;
+    while (top > 0i64) decreases top { if (((q >> ((top =>! uint64) => uint128)) & 1u128) != 0u128) { break; } top = top - 1i64; }
+    int64:down = top - 52i64;
+    if (down <= 0i64) { down = 1i64; }                  // there are never that few: one millionth has 60 bits
+    uint128:cut = (down =>! uint64) => uint128;
+    uint64:mantissa = ((q >> cut) & ((1u128 << 64u128) - 1u128)) =>! uint64;
+    uint128:lost = q & ((1u128 << cut) - 1u128);
+    uint128:half = 1u128 << (cut - 1u128);
+    if ((lost > half) || ((lost == half) && ((rest != 0u64) || ((mantissa & 1u64) != 0u64)))) { mantissa = mantissa + 1u64; }
+    int64:exponent = top - 80i64 + 1023i64;
+    if (mantissa == 9007199254740992u64) { mantissa = mantissa >> 1u64; exponent = exponent + 1i64; }
+    pass (((is (minus) : 1u64 : 0u64) << 63u64) | ((exponent =>! uint64) << 52u64) | (mantissa & 4503599627370495u64));
+};
+
+// The nearest millionths, halves away from zero. What is too large is the largest there is, and a NaN is NOT_A_NUMBER.
+pub func:millionths_of = int64(uint64:bits) pure never fails {
+    bool:minus = ((bits >> 63u64) != 0u64);
+    int64:exponent = ((bits >> 52u64) & 2047u64) =>! int64;
+    uint64:mantissa = bits & 4503599627370495u64;
+    if (exponent == 2047i64) { if (mantissa != 0u64) { pass NOT_A_NUMBER; } pass (is (minus) : -9223372036854775806i64 : 9223372036854775806i64); }
+    if (exponent < 1001i64) { pass 0i64; }              // less than half of a millionth
+    if (exponent > 1066i64) { pass (is (minus) : -9223372036854775806i64 : 9223372036854775806i64); }
+    // The number is (1.mantissa) * 2^(exponent - 1023); as a whole number of 2^-74
+    uint128:n = ((mantissa | 4503599627370496u64) => uint128) * 1000000u128;            // times 2^(exponent - 1075)
+    int64:shift = 1075i64 - exponent;
+    uint128:v = 0u128;
+    if (shift <= 0i64) { v = n << (((0i64 - shift) =>! uint64) => uint128); }
+    else { uint128:s = (shift =>! uint64) => uint128; v = (n + (1u128 << (s - 1u128))) >> s; }
+    if (v > 9223372036854775806u128) { v = 9223372036854775806u128; }
+    int64:out = (v =>! uint64) =>! int64;
+    pass (is (minus) : 0i64 - out : out);
+};

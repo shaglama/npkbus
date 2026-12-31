@@ -1,0 +1,244 @@
+mod:wp12_desktop;
+
+// The desktop services on a session bus, for tests/desktop.py: the first number of what is said tells what to do.
+use "../src/contracts/types_errors.npk".*;
+use "../src/desktop/atspi2_bridge.npk".*;
+use "../src/desktop/atspi2_types_cache.npk".*;
+use "../src/transport/bus_connection.npk".*;
+use "./batch.npk".*;
+use "./pieces.npk".*;
+use "./talk.npk".*;
+use "./words.npk".{Out, out_make, put64, put_text};
+
+func:code_of = int64(Error:e) never fails {
+    pick (e) {
+        (EBusBadUse) { pass 2i64; }, (EBusAddress) { pass 3i64; }, (EBusAddressTooLong) { pass 4i64; }, (EBusNoBus) { pass 5i64; }, (EBusTooManyPending) { pass 6i64; }, (EBusTooManyRules) { pass 7i64; },
+        (EBusSendQueueFull) { pass 8i64; }, (EBusDisconnected) { pass 9i64; }, (*) { pass 99i64; }
+    }
+};
+func:tell = NIL(int64:code, int64:value, Out->:o) never fails { drop answer(code, value, 0i64, 0i64, o.bytes[0i64...o.n]); pass NIL; };
+
+func:rect_in = AtspiRect(fixed uint8[]:b, In->:i) never fails {
+    int64:x = raw number_in(b, i);
+    int64:y = raw number_in(b, i);
+    int64:w = raw number_in(b, i);
+    pass AtspiRect{ x: x, y: y, w: w, h: raw number_in(b, i) };
+};
+// Enums by their numbers
+func:role_in = AtspiRole(int64:n) pure never fails {
+    pick (n) {
+        (0i64) { pass AtspiRole.Invalid; }, (1i64) { pass AtspiRole.AcceleratorLabel; }, (2i64) { pass AtspiRole.Alert; }, (3i64) { pass AtspiRole.Animation; }, (4i64) { pass AtspiRole.Arrow; },
+        (5i64) { pass AtspiRole.Calendar; }, (6i64) { pass AtspiRole.Canvas; }, (7i64) { pass AtspiRole.CheckBox; }, (8i64) { pass AtspiRole.CheckMenuItem; }, (9i64) { pass AtspiRole.ColorChooser; },
+        (10i64) { pass AtspiRole.ColumnHeader; }, (11i64) { pass AtspiRole.ComboBox; }, (12i64) { pass AtspiRole.DateEditor; }, (13i64) { pass AtspiRole.DesktopIcon; }, (14i64) { pass AtspiRole.DesktopFrame; },
+        (15i64) { pass AtspiRole.Dial; }, (16i64) { pass AtspiRole.Dialog; }, (17i64) { pass AtspiRole.DirectoryPane; }, (18i64) { pass AtspiRole.DrawingArea; }, (19i64) { pass AtspiRole.FileChooser; },
+        (20i64) { pass AtspiRole.Filler; }, (21i64) { pass AtspiRole.FocusTraversable; }, (22i64) { pass AtspiRole.FontChooser; }, (23i64) { pass AtspiRole.Frame; }, (24i64) { pass AtspiRole.GlassPane; },
+        (25i64) { pass AtspiRole.HtmlContainer; }, (26i64) { pass AtspiRole.Icon; }, (27i64) { pass AtspiRole.Image; }, (28i64) { pass AtspiRole.InternalFrame; }, (29i64) { pass AtspiRole.Label; },
+        (30i64) { pass AtspiRole.LayeredPane; }, (31i64) { pass AtspiRole.List; }, (32i64) { pass AtspiRole.ListItem; }, (33i64) { pass AtspiRole.Menu; }, (34i64) { pass AtspiRole.MenuBar; },
+        (35i64) { pass AtspiRole.MenuItem; }, (36i64) { pass AtspiRole.OptionPane; }, (37i64) { pass AtspiRole.PageTab; }, (38i64) { pass AtspiRole.PageTabList; }, (39i64) { pass AtspiRole.Panel; },
+        (40i64) { pass AtspiRole.PasswordText; }, (41i64) { pass AtspiRole.PopupMenu; }, (42i64) { pass AtspiRole.ProgressBar; }, (43i64) { pass AtspiRole.Button; }, (44i64) { pass AtspiRole.RadioButton; },
+        (45i64) { pass AtspiRole.RadioMenuItem; }, (46i64) { pass AtspiRole.RootPane; }, (47i64) { pass AtspiRole.RowHeader; }, (48i64) { pass AtspiRole.ScrollBar; }, (49i64) { pass AtspiRole.ScrollPane; },
+        (50i64) { pass AtspiRole.Separator; }, (51i64) { pass AtspiRole.Slider; }, (52i64) { pass AtspiRole.SpinButton; }, (53i64) { pass AtspiRole.SplitPane; }, (54i64) { pass AtspiRole.StatusBar; },
+        (55i64) { pass AtspiRole.Table; }, (56i64) { pass AtspiRole.TableCell; }, (57i64) { pass AtspiRole.TableColumnHeader; }, (58i64) { pass AtspiRole.TableRowHeader; }, (59i64) { pass AtspiRole.TearoffMenuItem; },
+        (60i64) { pass AtspiRole.Terminal; }, (61i64) { pass AtspiRole.Text; }, (62i64) { pass AtspiRole.ToggleButton; }, (63i64) { pass AtspiRole.ToolBar; }, (64i64) { pass AtspiRole.ToolTip; },
+        (65i64) { pass AtspiRole.Tree; }, (66i64) { pass AtspiRole.TreeTable; }, (67i64) { pass AtspiRole.Unknown; }, (68i64) { pass AtspiRole.Viewport; }, (69i64) { pass AtspiRole.Window; },
+        (70i64) { pass AtspiRole.Extended; }, (71i64) { pass AtspiRole.Header; }, (72i64) { pass AtspiRole.Footer; }, (73i64) { pass AtspiRole.Paragraph; }, (74i64) { pass AtspiRole.Ruler; },
+        (75i64) { pass AtspiRole.Application; }, (76i64) { pass AtspiRole.Autocomplete; }, (77i64) { pass AtspiRole.Editbar; }, (78i64) { pass AtspiRole.Embedded; }, (79i64) { pass AtspiRole.Entry; },
+        (80i64) { pass AtspiRole.Chart; }, (81i64) { pass AtspiRole.Caption; }, (82i64) { pass AtspiRole.DocumentFrame; }, (83i64) { pass AtspiRole.Heading; }, (84i64) { pass AtspiRole.Page; },
+        (85i64) { pass AtspiRole.Section; }, (86i64) { pass AtspiRole.RedundantObject; }, (87i64) { pass AtspiRole.Form; }, (88i64) { pass AtspiRole.Link; }, (89i64) { pass AtspiRole.InputMethodWindow; },
+        (90i64) { pass AtspiRole.TableRow; }, (91i64) { pass AtspiRole.TreeItem; }, (92i64) { pass AtspiRole.DocumentSpreadsheet; }, (93i64) { pass AtspiRole.DocumentPresentation; }, (94i64) { pass AtspiRole.DocumentText; },
+        (95i64) { pass AtspiRole.DocumentWeb; }, (96i64) { pass AtspiRole.DocumentEmail; }, (97i64) { pass AtspiRole.Comment; }, (98i64) { pass AtspiRole.ListBox; }, (99i64) { pass AtspiRole.Grouping; },
+        (100i64) { pass AtspiRole.ImageMap; }, (101i64) { pass AtspiRole.Notification; }, (102i64) { pass AtspiRole.InfoBar; }, (103i64) { pass AtspiRole.LevelBar; }, (104i64) { pass AtspiRole.TitleBar; },
+        (105i64) { pass AtspiRole.BlockQuote; }, (106i64) { pass AtspiRole.Audio; }, (107i64) { pass AtspiRole.Video; }, (108i64) { pass AtspiRole.Definition; }, (109i64) { pass AtspiRole.Article; },
+        (110i64) { pass AtspiRole.Landmark; }, (111i64) { pass AtspiRole.Log; }, (112i64) { pass AtspiRole.Marquee; }, (113i64) { pass AtspiRole.Math; }, (114i64) { pass AtspiRole.Rating; },
+        (115i64) { pass AtspiRole.Timer; }, (116i64) { pass AtspiRole.Static; }, (117i64) { pass AtspiRole.MathFraction; }, (118i64) { pass AtspiRole.MathRoot; }, (119i64) { pass AtspiRole.Subscript; },
+        (120i64) { pass AtspiRole.Superscript; }, (121i64) { pass AtspiRole.DescriptionList; }, (122i64) { pass AtspiRole.DescriptionTerm; }, (123i64) { pass AtspiRole.DescriptionValue; }, (124i64) { pass AtspiRole.Footnote; },
+        (125i64) { pass AtspiRole.ContentDeletion; }, (126i64) { pass AtspiRole.ContentInsertion; }, (127i64) { pass AtspiRole.Mark; }, (128i64) { pass AtspiRole.Suggestion; }, (129i64) { pass AtspiRole.PushButtonMenu; },
+        (*) { pass AtspiRole.Switch; }
+    }
+};
+func:relation_in = AtspiRelationType(int64:n) pure never fails {
+    pick (n) { (1i64) { pass AtspiRelationType.LabelFor; }, (2i64) { pass AtspiRelationType.LabelledBy; }, (3i64) { pass AtspiRelationType.ControllerFor; }, (*) { pass AtspiRelationType.DescribedBy; } }
+};
+func:numbers_in = List<int64>(fixed uint8[]:b, In->:i) never fails {
+    int64:n = raw number_in(b, i);
+    List<int64>:l = raw list_init::<int64>(n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { drop list_push(@l, raw number_in(b, i)); k = k + 1i64; }
+    pass (move(l));
+};
+func:node_in = AtspiNodeDesc(fixed uint8[]:b, In->:i) never fails {
+    int64:id = raw number_in(b, i);
+    int64:parent = raw number_in(b, i);
+    AtspiRole:role = raw role_in(raw number_in(b, i));
+    string:name = raw text_in(b, i);
+    AtspiNodeDesc:d = raw node_desc(id, parent, role, name);
+    d.children = raw numbers_in(b, i);
+    d.states = (raw number_in(b, i)) =>! uint64;
+    d.description = raw text_in(b, i);
+    d.help = raw text_in(b, i);
+    d.identifier = raw text_in(b, i);
+    d.can = raw number_in(b, i);
+    d.bounds = raw rect_in(b, i);
+    d.window = raw number_in(b, i);
+    d.on_screen = ((raw number_in(b, i)) != 0i64);
+    d.screen_x = raw number_in(b, i);
+    d.screen_y = raw number_in(b, i);
+    d.active = raw number_in(b, i);
+    int64:n = raw number_in(b, i);
+    while (n > 0i64) decreases n { n = n - 1i64; string:x = raw text_in(b, i); string:y = raw text_in(b, i); string:z = raw text_in(b, i); drop list_push(@d.actions, AtspiAction{ name: move(x), description: move(y), key: move(z) }); }
+    n = raw number_in(b, i);
+    while (n > 0i64) decreases n { n = n - 1i64; string:x = raw text_in(b, i); string:y = raw text_in(b, i); drop list_push(@d.attributes, AtspiAttribute{ key: move(x), value: move(y) }); }
+    n = raw number_in(b, i);
+    while (n > 0i64) decreases n { n = n - 1i64; AtspiRelationType:t = raw relation_in(raw number_in(b, i)); drop list_push(@d.relations, AtspiRelation{ type: t, target: raw number_in(b, i) }); }
+    d.value.least = raw number_in(b, i);
+    d.value.most = raw number_in(b, i);
+    d.value.step = raw number_in(b, i);
+    d.value.now = raw number_in(b, i);
+    d.value.text = raw text_in(b, i);
+    d.text.content = raw text_in(b, i);
+    d.text.lines = raw numbers_in(b, i);
+    d.text.caret = raw number_in(b, i);
+    d.text.selected_from = raw number_in(b, i);
+    d.text.selected_to = raw number_in(b, i);
+    d.text.caret_box = raw rect_in(b, i);
+    n = raw number_in(b, i);
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(@d.text.line_boxes, raw rect_in(b, i)); }
+    d.table.rows = raw number_in(b, i);
+    d.table.columns = raw number_in(b, i);
+    d.cell.row = raw number_in(b, i);
+    d.cell.column = raw number_in(b, i);
+    d.cell.row_span = raw number_in(b, i);
+    d.cell.column_span = raw number_in(b, i);
+    pass d;
+};
+func:news_in = AtspiWindowNews(int64:n) pure never fails {
+    pick (n) {
+        (0i64) { pass AtspiWindowNews.Created; }, (1i64) { pass AtspiWindowNews.Closed; }, (2i64) { pass AtspiWindowNews.Activated; }, (3i64) { pass AtspiWindowNews.Deactivated; }, (4i64) { pass AtspiWindowNews.Minimized; },
+        (5i64) { pass AtspiWindowNews.Maximized; }, (*) { pass AtspiWindowNews.Restored; }
+    }
+};
+func:update_in = AtspiTreeUpdate(fixed uint8[]:b) never fails {
+    In:i = In{ at: 0i64 };
+    bool:whole = ((raw number_in(b, @i)) != 0i64);
+    AtspiTreeUpdate:u = raw tree_update(whole, raw number_in(b, @i));
+    int64:n = raw number_in(b, @i);
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(@u.nodes, raw node_in(b, @i)); }
+    u.removed = raw numbers_in(b, @i);
+    n = raw number_in(b, @i);
+    while (n > 0i64) decreases n { n = n - 1i64; int64:w = raw number_in(b, @i); drop list_push(@u.windows, AtspiWindowChange{ window: w, news: raw news_in(raw number_in(b, @i)) }); }
+    n = raw number_in(b, @i);
+    while (n > 0i64) decreases n { n = n - 1i64; int64:node = raw number_in(b, @i); string:t = raw text_in(b, @i); drop list_push(@u.announcements, AtspiAnnouncement{ node: node, text: move(t), urgent: (raw number_in(b, @i)) != 0i64 }); }
+    pass (move(u));
+};
+
+struct:Desk = { BusConnection:session; Atspi2Bridge:a11y; };
+
+func:put_a11y = NIL(Desk->:d, Out->:o) never fails {
+    bool:more = true;
+    while (more) unbounded {
+        AtspiEvent:e = raw atspi_next_event(@d.a11y);
+        more = (e.news != AtspiNews.Nothing);
+        if (more) {
+            drop put64(o, e.news =>! int64);
+            drop put64(o, e.request =>! int64);
+            drop put64(o, e.node);
+            drop put64(o, e.a);
+            drop put64(o, e.b);
+            drop put_sized(o, string_bytes(e.text));
+        }
+    }
+    pass NIL;
+};
+func:route = NIL(Desk->:d, int64:now) never fails {
+    bool:more = true;
+    while (more) unbounded {
+        BusEvent:e = raw conn_next_event(@d.session);
+        more = (e.kind != BusEventKind.Nothing);
+        if (more) {
+            if (e.kind == BusEventKind.Connected) { Result<NIL>:r = atspi_start(@d.a11y, @d.session, now); if (r.is_error) { } }
+            bool:taken = raw atspi_on_session_event(@d.a11y, @d.session, e, now);
+        }
+    }
+    pass NIL;
+};
+
+func:play = int64(string:address, BusLimits:limits, int64:now, Out->:o) {
+    BusConnection:c = relay conn_open_any(address, limits, now);
+    Desk:d = Desk{ session: move(c), a11y: raw atspi_new("Tested", "npkgui", "0.9", limits) };
+    drop tell(0i64, 0i64, o);
+    while (true) unbounded {
+        Spoken:s = raw next_spoken();
+        if (!s.there) { drop conn_close(@d.session); pass 0i64; }
+        o.n = 0i64;
+        int64:a = s.n[1i64];
+        int64:v = 0i64;
+        pick (s.n[0i64]) {
+            (3i64) {                    // everything is ready
+                drop conn_on_ready(@d.session, true, true, a);
+                drop route(@d, a);
+                drop conn_flush(@d.session);
+                if ((raw atspi_descriptor(@d.a11y)) >= 0i32) { drop atspi_on_ready(@d.a11y, true, true, a); }
+                drop put_a11y(@d, o);
+            },
+            (4i64) { drop conn_on_tick(@d.session, a); drop route(@d, a); drop atspi_on_tick(@d.a11y, @d.session, a); drop put_a11y(@d, o); },
+            (5i64) { drop atspi_force(@d.a11y, @d.session, a); drop put_a11y(@d, o); },
+            (6i64) { drop atspi_publish_tree_update(@d.a11y, raw update_in(s.bytes[0i64...s.bytes.len]), a); },
+            (7i64) {
+                int64[6]:x = [(raw atspi_phase(@d.a11y)) =>! int64, (raw atspi_descriptor(@d.a11y)) => int64, (raw atspi_wanted_events(@d.a11y)) => int64, raw atspi_next_deadline(@d.a11y), (raw conn_wanted_events(@d.session)) => int64, raw open_files()];
+                int64:i = 0i64;
+                while (i < 6i64) decreases (6i64 - i) { drop put64(o, x[i]); i = i + 1i64; }
+            },
+            (25i64) { drop atspi_stop(@d.a11y, @d.session); drop conn_flush(@d.session); drop conn_close(@d.session); drop tell(0i64, 0i64, o); pass 1i64; },
+            (*) { v = -1i64; }
+        }
+        drop tell(0i64, v, o);
+    }
+    pass 0i64;
+};
+
+func:change = NIL(BusLimits->:l, int64:which, int64:v) never fails { pick (which) { (3i64) { l.max_send_queue_bytes = v; }, (9i64) { l.handshake_ns = v; }, (11i64) { l.max_text_bytes = v; }, (*) { } } pass NIL; };
+func:main = int32(cstring[]:argv) {
+    BusLimits:limits = DEFAULT_BUS_LIMITS;
+    Out:o = raw out_make();
+    while (true) unbounded {
+        Spoken:s = raw next_spoken();
+        if (!s.there) { exit 0i32; }
+        o.n = 0i64;
+        if (s.n[0i64] == 0i64) { drop change(@limits, s.n[1i64], s.n[2i64]); drop tell(0i64, 0i64, @o); continue; }
+        if (s.n[0i64] == 21i64) { drop tell(0i64, raw open_files(), @o); continue; }
+        fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
+        Result<int64>:r = play(string_concat(string_from_bytes(b.ptr, b.len), ""), limits, s.n[1i64], @o);
+        if (r.is_error) { drop tell(raw code_of(r.err), 0i64, @o); }
+        else if ((r ?| 0i64) == 0i64) { exit 0i32; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusBadUse) { exit 90i32; },
+        (EBusDisconnected) { exit 90i32; },
+        (EBusSendQueueFull) { exit 90i32; },
+        (EBusTooManyRules) { exit 90i32; },
+        (EBusAddressTooLong) { exit 90i32; },
+        (EBusNoBus) { exit 90i32; },
+        (EBusAddress) { exit 90i32; },
+        (EBusTooManyPending) { exit 90i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
