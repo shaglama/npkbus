@@ -1,0 +1,140 @@
+mod:introspect_xml_gen;
+
+// What an object can do, as one text for each interface: whoever answers calls looks there, and so does whoever asks what there is. One line for each member:
+//     m Name|in:type,in:type|out:type      a method. Both lists can be empty
+//     s Name|value:type                    a signal
+//     p Name|type|access                   a property: read, write or readwrite
+use "../contracts/types_errors.npk".*;
+
+// A member that has been found: parts of the interface's text.
+#[derive(Copy)]
+pub struct:MemberAt = { bool:there; Span:accepts; Span:returns; };
+fixed MemberAt:NO_MEMBER = MemberAt{ there: false, accepts: NO_SPAN, returns: NO_SPAN };
+
+// The end of a part: where `mark` or the end of the line is.
+func:part_end = int64(fixed uint8[]:t, int64:from, uint8:mark) never fails {
+    int64:i = from;
+    while (i < t.len) decreases (t.len - i) { if (i < 0i64) { pass t.len; } if ((t[i] == mark) || (t[i] == 10u8)) { pass i; } i = i + 1i64; }
+    pass t.len;
+};
+
+// `kind`: m, s or p.
+pub func:find_member = MemberAt(string:members, uint8:kind, fixed uint8[]:name) never fails {
+    fixed uint8[]:t = string_bytes(members);
+    int64:at = 0i64;
+    while (at < t.len) unbounded {
+        int64:line = raw part_end(t, at, 10u8);
+        int64:first = raw part_end(t, at, 124u8);
+        if ((first < line) && (first - at == name.len + 2i64) && (t[at] == kind)) {
+            if (raw same_bytes(raw span_of(t, Span{ at: at + 2i64, len: name.len }), name)) {
+                int64:second = raw part_end(t, first + 1i64, 124u8);
+                pass MemberAt{ there: true, accepts: Span{ at: first + 1i64, len: second - first - 1i64 }, returns: is (second < line) : Span{ at: second + 1i64, len: line - second - 1i64 } : NO_SPAN };
+            }
+        }
+        at = line + 1i64;
+    }
+    pass NO_MEMBER;
+};
+
+// Whether a list of name:type, as it stands in the text, has this signature.
+pub func:list_has_signature = bool(string:members, Span:list, fixed uint8[]:signature) never fails {
+    fixed uint8[]:t = raw span_of(string_bytes(members), list);
+    int64:k = 0i64;
+    bool:type = false;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        uint8:c = t[i];
+        i = i + 1i64;
+        if (c == 58u8) { type = true; continue; }
+        if (c == 44u8) { type = false; continue; }
+        if (type) {
+            if (k >= signature.len) { pass false; }
+            if (signature[k] != c) { pass false; }
+            k = k + 1i64;
+        }
+    }
+    pass (k == signature.len);
+};
+
+// --- XML, as org.freedesktop.DBus.Introspectable has it. The same bytes for the same texts
+
+func:add = NIL(List<uint8>->:out, fixed uint8[]:t) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { drop list_push(out, t[i]); i = i + 1i64; }
+    pass NIL;
+};
+func:say = NIL(List<uint8>->:out, string:t) never fails { drop add(out, string_bytes(t)); pass NIL; };
+
+func:say_list = NIL(List<uint8>->:out, fixed uint8[]:list, string:direction) never fails {
+    int64:at = 0i64;
+    while (at < list.len) unbounded {
+        int64:next = raw part_end(list, at, 44u8);
+        int64:colon = raw part_end(list, at, 58u8);
+        if (colon < next) {
+            drop say(out, "      <arg name=\"");
+            drop add(out, list[at...colon]);
+            drop say(out, "\" type=\"");
+            drop add(out, list[(colon + 1i64)...next]);
+            drop say(out, direction);
+            drop say(out, "\"/>\n");
+        }
+        at = next + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:begin_xml = NIL(List<uint8>->:out) never fails {
+    drop say(out, "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n");
+    pass NIL;
+};
+pub func:xml_interface = NIL(List<uint8>->:out, string:name, string:members) never fails {
+    fixed uint8[]:t = string_bytes(members);
+    drop say(out, "  <interface name=\"");
+    drop say(out, name);
+    drop say(out, "\">\n");
+    int64:at = 0i64;
+    while (at < t.len) unbounded {
+        int64:line = raw part_end(t, at, 10u8);
+        int64:first = raw part_end(t, at, 124u8);
+        int64:second = is (first < line) : (raw part_end(t, first + 1i64, 124u8)) : line;
+        if ((first < line) && (first > at + 2i64)) {
+            uint8:kind = t[at];
+            fixed uint8[]:called = t[(at + 2i64)...first];
+            fixed uint8[]:accepts = t[(first + 1i64)...second];
+            fixed uint8[]:returns = t[(is (second < line) : second + 1i64 : line)...line];
+            if (kind == 112u8) {                    // p
+                drop say(out, "    <property name=\"");
+                drop add(out, called);
+                drop say(out, "\" type=\"");
+                drop add(out, accepts);
+                drop say(out, "\" access=\"");
+                drop add(out, returns);
+                drop say(out, "\"/>\n");
+            }
+            else {
+                drop say(out, is (kind == 109u8) : "    <method name=\"" : "    <signal name=\"");
+                drop add(out, called);
+                if ((accepts.len == 0i64) && (returns.len == 0i64)) { drop say(out, "\"/>\n"); }
+                else {
+                    drop say(out, "\">\n");
+                    drop say_list(out, accepts, is (kind == 109u8) : "\" direction=\"in" : "");
+                    drop say_list(out, returns, "\" direction=\"out");
+                    drop say(out, is (kind == 109u8) : "    </method>\n" : "    </signal>\n");
+                }
+            }
+        }
+        at = line + 1i64;
+    }
+    drop say(out, "  </interface>\n");
+    pass NIL;
+};
+pub func:xml_child = NIL(List<uint8>->:out, fixed uint8[]:name) never fails { drop say(out, "  <node name=\""); drop add(out, name); drop say(out, "\"/>\n"); pass NIL; };
+pub func:end_xml = NIL(List<uint8>->:out) never fails { drop say(out, "</node>\n"); pass NIL; };
+
+// --- What every object has
+
+pub func:peer_members = string() never fails { pass "m Ping||\nm GetMachineId||machine_uuid:s"; };
+pub func:introspectable_members = string() never fails { pass "m Introspect||xml_data:s"; };
+pub func:properties_members = string() never fails {
+    pass "m Get|interface_name:s,property_name:s|value:v\nm GetAll|interface_name:s|properties:a{sv}\nm Set|interface_name:s,property_name:s,value:v|\ns PropertiesChanged|interface_name:s,changed_properties:a{sv},invalidated_properties:as";
+};

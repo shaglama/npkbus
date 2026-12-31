@@ -1,0 +1,234 @@
+mod:wp09_player;
+
+// One connection to a bus, for tests/player.py: the first number of what is said tells what to do.
+use "../src/contracts/types_errors.npk".*;
+use "../src/transport/address_sasl.npk".*;
+use "../src/transport/bus_connection.npk".*;
+use "../src/wire/demarshaler.npk".*;
+use "../src/wire/marshaler.npk".{FrameEncoder, MessageHead, frame_encoder, reset_frame};
+use "./batch.npk".*;
+use "./body.npk".*;
+use "./talk.npk".*;
+use "./words.npk".{Out, out_make, put64, put_text};
+
+func:code_of = int64(Error:e) never fails {
+    pick (e) {
+        (EBusWire) { pass 1i64; }, (EBusBadUse) { pass 2i64; }, (EBusAddress) { pass 3i64; }, (EBusAddressTooLong) { pass 4i64; }, (EBusNoBus) { pass 5i64; }, (EBusTooManyPending) { pass 6i64; },
+        (EBusTooManyRules) { pass 7i64; }, (EBusSendQueueFull) { pass 8i64; }, (EBusDisconnected) { pass 9i64; }, (*) { pass 99i64; }
+    }
+};
+func:tell = NIL(int64:code, int64:value, Out->:o) never fails { drop answer(code, value, 0i64, 0i64, o.bytes[0i64...o.n]); pass NIL; };
+func:number_or = NIL(Result<int64>:r, Out->:o) never fails { int64:code = 0i64; if (r.is_error) { code = raw code_of(r.err); } drop tell(code, r ?| 0i64, o); pass NIL; };
+
+func:put_bytes_of = NIL(Out->:o, fixed uint8[]:t) never fails { drop put64(o, t.len); drop put_text(o, t); pass NIL; };
+
+// Everything that has happened, with the descriptors that came along taken and looked at.
+func:put_events = NIL(BusConnection->:c, Out->:o, bool:take) never fails {
+    int64:n = 0i64;
+    while (n < 100000i64) decreases (100000i64 - n) {
+        n = n + 1i64;
+        BusEvent:e = raw conn_next_event(c);
+        if (e.kind == BusEventKind.Nothing) { break; }
+        drop put64(o, e.kind =>! int64);
+        drop put64(o, e.id);
+        drop put64(o, e.call.id);
+        drop put64(o, is (e.good) : 1i64 : 0i64);
+        drop put64(o, e.place);
+        drop put64(o, is (e.m.bytes == 0i64) : 0i64 : e.value.at);
+        drop put_bytes_of(o, raw span_of(raw conn_bytes(c), e.part));
+        drop put_bytes_of(o, raw span_of(raw conn_bytes(c), Span{ at: 0i64, len: e.m.bytes }));
+        drop put64(o, is (take) : e.m.fds : 0i64);
+        int64:i = 0i64;
+        while (take && (i < e.m.fds)) decreases (e.m.fds - i) {
+            uint8[256]:b = [];
+            int32:file = raw conn_take_fd(c, i =>! uint32);
+            int64:got = raw file_start(file, b[0i64...256i64]);
+            drop put64(o, is (raw closes_on_exec(file)) : 1i64 : 0i64);
+            drop put_bytes_of(o, b[0i64...(is (got > 0i64) : got : 0i64)]);
+            drop shut(file => int64);
+            i = i + 1i64;
+        }
+    }
+    pass NIL;
+};
+
+func:call_it = int64(BusConnection->:c, Spoken->:s, FrameEncoder->:body) {
+    fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
+    Texts:t = Texts{ at: 0i64 };
+    string:to = raw next_text(b, @t);
+    string:path = raw next_text(b, @t);
+    string:interface = raw next_text(b, @t);
+    string:member = raw next_text(b, @t);
+    drop reset_frame(body);
+    drop write_body(body, raw rest_of(b, @t));
+    if (s.n[0i64] == 6i64) {
+        MessageHead:h = raw signal_head(path, interface, member);
+        h.destination = move(to);
+        relay emit_signal(c, @h, body);
+        pass 0i64;
+    }
+    MessageHead:h = raw call_head(to, path, interface, member);
+    h.flags = s.n[1i64];
+    CallId:id = relay call_async(c, @h, body, s.n[2i64]);
+    pass id.id;
+};
+func:match_it = int64(BusConnection->:c, fixed uint8[]:b) {
+    Texts:t = Texts{ at: 0i64 };
+    string:sender = raw next_text(b, @t);
+    string:path = raw next_text(b, @t);
+    string:space = raw next_text(b, @t);
+    string:interface = raw next_text(b, @t);
+    string:member = raw next_text(b, @t);
+    string:arg0 = raw next_text(b, @t);
+    MatchRule:r = raw match_rule(sender, path, interface, member);
+    r.path_namespace = move(space);
+    r.arg0 = move(arg0);
+    MatchId:id = relay add_match_rule(c, @r);
+    pass id.id;
+};
+func:do_it = int64(BusConnection->:c, Spoken->:s, FrameEncoder->:body) {
+    fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
+    Texts:t = Texts{ at: 0i64 };
+    int64:a = s.n[1i64];
+    pick (s.n[0i64]) {
+        (5i64, 6i64) { int64:id = relay call_it(c, s, body); pass id; },
+        (7i64) { drop reset_frame(body); drop write_body(body, b); relay reply_return(c, InboundCallId{ id: a }, body); pass 0i64; },
+        (8i64) { string:name = raw next_text(b, @t); string:text = raw next_text(b, @t); relay reply_error(c, InboundCallId{ id: a }, name, text); pass 0i64; },
+        (9i64) { int64:id = relay match_it(c, b); pass id; },
+        (10i64) { drop remove_match_rule(c, MatchId{ id: a }); pass 0i64; },
+        (11i64) { string:name = raw next_text(b, @t); NameWatchId:id = relay watch_name(c, name); pass id.id; },
+        (12i64) { drop unwatch_name(c, NameWatchId{ id: a }); pass 0i64; },
+        (14i64) { string:name = raw next_text(b, @t); CallId:id = relay request_name(c, name, a =>! uint32); pass id.id; },
+        (15i64) { string:name = raw next_text(b, @t); CallId:id = relay release_name(c, name); pass id.id; },
+        (16i64) { string:path = raw next_text(b, @t); ObjectRegId:id = relay register_object_handler(c, path, s.n[2i64] != 0i64); pass id.id; },
+        (17i64) { string:name = raw next_text(b, @t); string:members = raw next_text(b, @t); relay add_object_interface(c, ObjectRegId{ id: a }, name, members); pass 0i64; },
+        (18i64) { drop unregister_object(c, ObjectRegId{ id: a }); pass 0i64; },
+        (19i64) { drop forget_call(c, CallId{ id: a }); pass 0i64; },
+        (20i64) { pass (raw memory_file(b)); },
+        (26i64) { drop shut(a); pass 0i64; },
+        (*) { fail EBusBadUse; }
+    }
+};
+func:change = NIL(BusLimits->:l, int64:which, int64:v) never fails {
+    pick (which) {
+        (0i64) { l.max_msg_bytes = v; }, (1i64) { l.max_fds = v; }, (2i64) { l.max_pending_calls = v; }, (3i64) { l.max_send_queue_bytes = v; }, (4i64) { l.max_send_queue_msgs = v; }, (5i64) { l.max_match_rules = v; },
+        (6i64) { l.max_watches = v; }, (7i64) { l.max_objects = v; }, (8i64) { l.max_msgs_per_ready = v; }, (9i64) { l.handshake_ns = v; }, (10i64) { l.call_ns = v; }, (*) { }
+    }
+    pass NIL;
+};
+
+// Everything that is said about one connection, until it is dropped. False when nothing more comes.
+func:play = bool(BusConnection->:c) never fails {
+    FrameEncoder:body = raw frame_encoder();
+    Out:o = raw out_make();
+    bool:take = true;
+    while (true) unbounded {
+        Spoken:s = raw next_spoken();
+        if (!s.there) { drop conn_close(c); pass false; }
+        o.n = 0i64;
+        int64:a = s.n[1i64];
+        pick (s.n[0i64]) {
+            (2i64) { take = (a != 0i64); drop tell(0i64, 0i64, @o); },
+            (3i64) { drop conn_on_ready(c, (s.n[2i64] & 1i64) != 0i64, (s.n[2i64] & 2i64) != 0i64, a); drop put_events(c, @o, take); drop tell(0i64, 0i64, @o); },
+            (4i64) { drop conn_on_tick(c, a); drop put_events(c, @o, take); drop tell(0i64, 0i64, @o); },
+            (13i64) { string:name = raw conn_owner(c, NameWatchId{ id: a }); drop put_text(@o, string_bytes(name)); drop tell(0i64, 0i64, @o); },
+            (21i64) {
+                int64[5]:v = [c.refused_replies, c.unwanted_signals, c.refused_calls, raw open_files(), c.calls_open];
+                int64:i = 0i64;
+                while (i < 5i64) decreases (5i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+                drop tell(0i64, 0i64, @o);
+            },
+            (22i64) { drop conn_close(c); drop put_events(c, @o, take); drop tell(0i64, 0i64, @o); },
+            (23i64) {
+                int64[8]:v = [(raw conn_state(c)) =>! int64, (raw conn_reason(c)) =>! int64, (raw conn_fault(c)) =>! int64, (raw conn_wanted_events(c)) => int64, raw conn_next_deadline(c), raw conn_queued_bytes(c),
+                              is (raw conn_takes_fds(c)) : 1i64 : 0i64, (raw conn_descriptor(c)) => int64];
+                int64:i = 0i64;
+                while (i < 8i64) decreases (8i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+                drop tell(0i64, 0i64, @o);
+            },
+            (24i64) { string:name = raw conn_name(c); drop put_text(@o, string_bytes(name)); drop tell(0i64, 0i64, @o); },
+            (25i64) { drop conn_close(c); drop tell(0i64, 0i64, @o); pass true; },
+            (*) { drop number_or(do_it(c, @s, @body), @o); }
+        }
+    }
+    pass false;
+};
+
+func:list_addresses = int64(fixed uint8[]:b, Out->:o) {
+    Texts:t = Texts{ at: 0i64 };
+    fixed uint8[]:list = raw next_bytes(b, @t);
+    fixed uint8[]:runtime = raw next_bytes(b, @t);
+    List<BusAddress>:all = relay parse_bus_address(list, runtime);
+    int64:i = 0i64;
+    while (i < all.count) decreases (all.count - i) {
+        BusAddress:x = all[i];
+        drop put64(o, is (x.abstract) : 1i64 : 0i64);
+        drop put_bytes_of(o, x.name[0i64...x.name_len]);
+        drop put_bytes_of(o, x.guid[0i64...(is (x.has_guid) : 32i64 : 0i64)]);
+        i = i + 1i64;
+    }
+    pass all.count;
+};
+// One connection. 0 when nothing more is said after it.
+func:talk_over = int64(string:address, BusLimits:limits, int64:now, Out->:o) {
+    BusConnection:c = relay conn_open_any(address, limits, now);
+    drop tell(0i64, 0i64, o);
+    pass (is (raw play(@c)) : 1i64 : 0i64);
+};
+
+func:main = int32(cstring[]:argv) {
+    BusLimits:limits = DEFAULT_BUS_LIMITS;
+    Out:o = raw out_make();
+    while (true) unbounded {
+        Spoken:s = raw next_spoken();
+        if (!s.there) { exit 0i32; }
+        if (s.n[0i64] == 0i64) { drop change(@limits, s.n[1i64], s.n[2i64]); drop tell(0i64, 0i64, @o); continue; }
+        fixed uint8[]:b = s.bytes[0i64...s.bytes.len];
+        o.n = 0i64;
+        if (s.n[0i64] == 21i64) { drop tell(0i64, raw open_files(), @o); continue; }
+        if (s.n[0i64] == 27i64) {
+            Result<int64>:g = list_addresses(b, @o);
+            drop number_or(g, @o);
+            continue;
+        }
+        if (s.n[0i64] == 28i64) {
+            BusKind:k = is (s.n[1i64] == 0i64) : BusKind.Session : (is (s.n[1i64] == 1i64) : BusKind.System : BusKind.Accessibility);
+            string:address = raw find_bus_address(k);
+            drop put_text(@o, string_bytes(address));
+            drop tell(0i64, 0i64, @o);
+            continue;
+        }
+        Result<int64>:r = talk_over(string_concat(string_from_bytes(b.ptr, b.len), ""), limits, s.n[1i64], @o);
+        if (r.is_error) { drop tell(raw code_of(r.err), 0i64, @o); }
+        else if ((r ?| 0i64) == 0i64) { exit 0i32; }
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusBadUse) { exit 90i32; },
+        (EBusDisconnected) { exit 90i32; },
+        (EBusSendQueueFull) { exit 90i32; },
+        (EBusTooManyRules) { exit 90i32; },
+        (EBusAddressTooLong) { exit 90i32; },
+        (EBusNoBus) { exit 90i32; },
+        (EBusAddress) { exit 90i32; },
+        (EBusTooManyPending) { exit 90i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

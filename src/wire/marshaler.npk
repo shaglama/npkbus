@@ -1,0 +1,331 @@
+mod:marshaler;
+
+// Writes messages. A body is written value by value, and its signature comes along by itself; what is in an array or a variant has to be what its signature says. The first mistake is kept in `fault`, and
+// nothing is sent then. Numbers go lowest byte first, and every byte that only fills a gap is 0.
+use "../contracts/types_errors.npk".*;
+use "./signature_align.npk".*;
+
+#[derive(Copy)]
+pub enum:EncodeFault = {
+    None;
+    WrongType;          // not what the signature of the array or variant around it says
+    BadSignature;       // of an array or a variant
+    BadText;            // no UTF-8, or with a 0 in it
+    BadPath;
+    Open;               // something is closed that isn't open, or not closed at the end
+    TooDeep;
+    TooLong;
+};
+
+// Something that is open: what its values have to be is sigs[from...to], of which `at` comes next. The body itself has no such signature, and gets one.
+#[derive(Copy)]
+struct:Opened = { uint8:kind; int64:length_at; int64:first; int64:from; int64:to; int64:at; };          // `kind`: a, (, {, v
+
+pub struct:FrameEncoder = {
+    List<uint8>:bytes;
+    List<uint8>:signature;              // of the values so far
+    List<uint8>:sigs;                   // those of arrays and variants that are open
+    Opened[65]:opened;
+    int64:depth;
+    List<int32>:fds;                    // descriptors that go along, each once. They stay the caller's
+    EncodeFault:fault;
+};
+
+pub func:frame_encoder = FrameEncoder() never fails {
+    pass FrameEncoder{ bytes: raw list_init::<uint8>(256i64), signature: raw list_init::<uint8>(32i64), sigs: raw list_init::<uint8>(32i64), opened: [], depth: 0i64, fds: raw list_init::<int32>(1i64),
+                       fault: EncodeFault.None };
+};
+pub func:reset_frame = NIL(FrameEncoder->:e) never fails {
+    drop list_clear(@e.bytes);
+    drop list_clear(@e.signature);
+    drop list_clear(@e.sigs);
+    drop list_clear(@e.fds);
+    e.depth = 0i64;
+    e.fault = EncodeFault.None;
+    pass NIL;
+};
+
+func:wrong = NIL(FrameEncoder->:e, EncodeFault:f) never fails { if (e.fault == EncodeFault.None) { e.fault = f; } pass NIL; };
+func:raw_byte = NIL(FrameEncoder->:e, uint8:b) never fails { drop list_push(@e.bytes, b); pass NIL; };
+func:pad = NIL(FrameEncoder->:e, int64:align) never fails {
+    int64:n = (0i64 - e.bytes.count) & (align - 1i64);
+    while (n > 0i64) decreases n { drop raw_byte(e, 0u8); n = n - 1i64; }
+    pass NIL;
+};
+func:raw_number = NIL(FrameEncoder->:e, uint64:v, int64:size) never fails {
+    drop pad(e, size);
+    uint64:rest = v;
+    int64:n = size;
+    while (n > 0i64) decreases n { drop raw_byte(e, (rest & 255u64) =>! uint8); rest = rest >> 8u64; n = n - 1i64; }
+    pass NIL;
+};
+func:raw_text = NIL(FrameEncoder->:e, fixed uint8[]:t) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { drop list_push(@e.bytes, t[i]); i = i + 1i64; }
+    drop raw_byte(e, 0u8);
+    pass NIL;
+};
+
+// Whether a value of this type may come now, and what comes after it. A struct or a pair begins with its bracket.
+func:takes = bool(FrameEncoder->:e, uint8:code) never fails {
+    if (e.fault != EncodeFault.None) { pass false; }
+    if (e.depth == 0i64) { drop list_push(@e.signature, code); pass true; }
+    Opened:o = e.opened[e.depth];
+    // An array begins its signature again for every element
+    if ((o.kind == 97u8) && (o.at >= o.to)) { o.at = o.from; }
+    bool:right = false;
+    if (o.from < 0i64) { drop list_push(@e.signature, code); right = true; }             // a struct of the body itself
+    else if (o.at < o.to) { right = (e.sigs[o.at] == code); o.at = o.at + 1i64; }
+    if (!right) { drop wrong(e, EncodeFault.WrongType); pass false; }
+    e.opened[e.depth] = o;
+    pass true;
+};
+
+pub func:put_byte = NIL(FrameEncoder->:e, uint8:v) never fails { if (raw takes(e, 121u8)) { drop raw_byte(e, v); } pass NIL; };
+pub func:put_bool = NIL(FrameEncoder->:e, bool:v) never fails { if (raw takes(e, 98u8)) { drop raw_number(e, is (v) : 1u64 : 0u64, 4i64); } pass NIL; };
+pub func:put_int16 = NIL(FrameEncoder->:e, int16:v) never fails { if (raw takes(e, 110u8)) { drop raw_number(e, (v =>! uint16) => uint64, 2i64); } pass NIL; };
+pub func:put_uint16 = NIL(FrameEncoder->:e, uint16:v) never fails { if (raw takes(e, 113u8)) { drop raw_number(e, v => uint64, 2i64); } pass NIL; };
+pub func:put_int32 = NIL(FrameEncoder->:e, int32:v) never fails { if (raw takes(e, 105u8)) { drop raw_number(e, (v =>! uint32) => uint64, 4i64); } pass NIL; };
+pub func:put_uint32 = NIL(FrameEncoder->:e, uint32:v) never fails { if (raw takes(e, 117u8)) { drop raw_number(e, v => uint64, 4i64); } pass NIL; };
+pub func:put_int64 = NIL(FrameEncoder->:e, int64:v) never fails { if (raw takes(e, 120u8)) { drop raw_number(e, v =>! uint64, 8i64); } pass NIL; };
+pub func:put_uint64 = NIL(FrameEncoder->:e, uint64:v) never fails { if (raw takes(e, 116u8)) { drop raw_number(e, v, 8i64); } pass NIL; };
+// A number in floating point, by its bits.
+pub func:put_double = NIL(FrameEncoder->:e, uint64:bits) never fails { if (raw takes(e, 100u8)) { drop raw_number(e, bits, 8i64); } pass NIL; };
+
+pub func:put_string = NIL(FrameEncoder->:e, fixed uint8[]:t) never fails {
+    if (!(raw takes(e, 115u8))) { pass NIL; }
+    if (!(raw validate_utf8(t))) { drop wrong(e, EncodeFault.BadText); pass NIL; }
+    drop raw_number(e, t.len =>! uint64, 4i64);
+    drop raw_text(e, t);
+    pass NIL;
+};
+pub func:put_text = NIL(FrameEncoder->:e, string:t) never fails { drop put_string(e, string_bytes(t)); pass NIL; };
+pub func:put_path = NIL(FrameEncoder->:e, fixed uint8[]:p) never fails {
+    if (!(raw takes(e, 111u8))) { pass NIL; }
+    if (!(raw validate_object_path(p))) { drop wrong(e, EncodeFault.BadPath); pass NIL; }
+    drop raw_number(e, p.len =>! uint64, 4i64);
+    drop raw_text(e, p);
+    pass NIL;
+};
+pub func:put_signature = NIL(FrameEncoder->:e, fixed uint8[]:s) never fails {
+    if (!(raw takes(e, 103u8))) { pass NIL; }
+    if (!(raw validate_signature(s))) { drop wrong(e, EncodeFault.BadSignature); pass NIL; }
+    drop raw_byte(e, s.len =>! uint8);
+    drop raw_text(e, s);
+    pass NIL;
+};
+// A descriptor that the other side gets, too. The same one twice goes along once.
+pub func:put_fd = NIL(FrameEncoder->:e, int32:file) never fails {
+    if (!(raw takes(e, 104u8))) { pass NIL; }
+    int64:i = 0i64;
+    while (i < e.fds.count) decreases (e.fds.count - i) { if (e.fds[i] == file) { break; } i = i + 1i64; }
+    if (i == e.fds.count) { drop list_push(@e.fds, file); }
+    drop raw_number(e, i =>! uint64, 4i64);
+    pass NIL;
+};
+
+// --- What has something in it. Each is closed by close_...
+
+func:open_one = NIL(FrameEncoder->:e, uint8:kind, int64:length_at, int64:from, int64:to) never fails {
+    if (e.depth >= 64i64) { drop wrong(e, EncodeFault.TooDeep); pass NIL; }
+    e.depth = e.depth + 1i64;
+    e.opened[e.depth] = Opened{ kind: kind, length_at: length_at, first: e.bytes.count, from: from, to: to, at: from };
+    pass NIL;
+};
+func:closes = bool(FrameEncoder->:e, uint8:kind) never fails {
+    if (e.fault != EncodeFault.None) { pass false; }
+    if (e.depth < 1i64) { drop wrong(e, EncodeFault.Open); pass false; }
+    if (e.opened[e.depth].kind != kind) { drop wrong(e, EncodeFault.Open); pass false; }
+    pass true;
+};
+func:push_all = int64(List<uint8>->:l, fixed uint8[]:s) never fails {
+    int64:at = l.count;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) { drop list_push(l, s[i]); i = i + 1i64; }
+    pass at;
+};
+
+// Any number of values of the type `element`.
+pub func:open_array = NIL(FrameEncoder->:e, fixed uint8[]:element) never fails {
+    if (e.fault != EncodeFault.None) { pass NIL; }
+    // A pair of key and value is a type only behind the letter for an array
+    uint8[256]:whole = [];
+    whole[0i64] = 97u8;
+    int64:n = is (element.len > 254i64) : 254i64 : element.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { whole[i + 1i64] = element[i]; i = i + 1i64; }
+    if ((element.len > 254i64) || (!(raw is_one_type(whole[0i64...(n + 1i64)])))) { drop wrong(e, EncodeFault.BadSignature); pass NIL; }
+    int64:from = e.sigs.count;
+    if (!(raw takes(e, 97u8))) { pass NIL; }
+    // The signature around it says what is in it, or learns it
+    Opened:o = e.opened[e.depth];
+    bool:told = ((e.depth > 0i64) && (o.from >= 0i64));
+    i = 0i64;
+    while (told && (i < element.len)) decreases (element.len - i) {
+        if (o.at + i >= o.to) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+        if (e.sigs[o.at + i] != element[i]) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+        i = i + 1i64;
+    }
+    if (told) { o.at = o.at + element.len; e.opened[e.depth] = o; } else { discard(raw push_all(@e.signature, element)); }
+    discard(raw push_all(@e.sigs, element));
+    drop raw_number(e, 0u64, 4i64);
+    int64:length_at = e.bytes.count - 4i64;
+    drop pad(e, raw type_align(element[0i64]));
+    drop open_one(e, 97u8, length_at, from, from + element.len);
+    pass NIL;
+};
+pub func:close_array = NIL(FrameEncoder->:e) never fails {
+    if (!(raw closes(e, 97u8))) { pass NIL; }
+    Opened:o = e.opened[e.depth];
+    if ((o.at != o.from) && (o.at != o.to)) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+    int64:n = e.bytes.count - o.first;
+    if (n > SPEC_MOST_ARRAY) { drop wrong(e, EncodeFault.TooLong); pass NIL; }
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { e.bytes[o.length_at + i] = ((n >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    drop list_truncate(@e.sigs, o.from);
+    e.depth = e.depth - 1i64;
+    pass NIL;
+};
+
+func:open_bracket = NIL(FrameEncoder->:e, uint8:code) never fails {
+    if (!(raw takes(e, code))) { pass NIL; }
+    drop pad(e, 8i64);
+    // What is in it goes on in the signature around it
+    Opened:o = e.opened[e.depth];
+    bool:told = ((e.depth > 0i64) && (o.from >= 0i64));
+    drop open_one(e, code, 0i64, is (told) : o.from : -1i64, is (told) : o.to : -1i64);
+    if (told && (e.fault == EncodeFault.None)) { e.opened[e.depth].at = o.at; }
+    pass NIL;
+};
+func:close_bracket = NIL(FrameEncoder->:e, uint8:code, uint8:end_code) never fails {
+    if (!(raw closes(e, code))) { pass NIL; }
+    int64:first = e.opened[e.depth].first;
+    if (!(raw takes(e, end_code))) { pass NIL; }
+    if ((e.bytes.count == first) && (code == 40u8)) { drop wrong(e, EncodeFault.BadSignature); pass NIL; }          // a struct has something in it
+    int64:at = e.opened[e.depth].at;
+    e.depth = e.depth - 1i64;
+    if ((e.depth > 0i64) && (e.opened[e.depth].from >= 0i64)) { e.opened[e.depth].at = at; }
+    pass NIL;
+};
+pub func:open_struct = NIL(FrameEncoder->:e) never fails { drop open_bracket(e, 40u8); pass NIL; };
+pub func:close_struct = NIL(FrameEncoder->:e) never fails { drop close_bracket(e, 40u8, 41u8); pass NIL; };
+// A key, and then its value. Only in an array.
+pub func:open_pair = NIL(FrameEncoder->:e) never fails {
+    if (e.fault != EncodeFault.None) { pass NIL; }
+    if (e.depth < 1i64) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+    if (e.opened[e.depth].kind != 97u8) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+    drop open_bracket(e, 123u8);
+    pass NIL;
+};
+pub func:close_pair = NIL(FrameEncoder->:e) never fails { drop close_bracket(e, 123u8, 125u8); pass NIL; };
+
+// One value of any type, with its type.
+pub func:open_variant = NIL(FrameEncoder->:e, fixed uint8[]:type) never fails {
+    if (!(raw takes(e, 118u8))) { pass NIL; }
+    if (!(raw is_one_type(type))) { drop wrong(e, EncodeFault.BadSignature); pass NIL; }
+    drop raw_byte(e, type.len =>! uint8);
+    drop raw_text(e, type);
+    int64:from = raw push_all(@e.sigs, type);
+    drop open_one(e, 118u8, 0i64, from, from + type.len);
+    pass NIL;
+};
+pub func:close_variant = NIL(FrameEncoder->:e) never fails {
+    if (!(raw closes(e, 118u8))) { pass NIL; }
+    Opened:o = e.opened[e.depth];
+    if (o.at != o.to) { drop wrong(e, EncodeFault.WrongType); pass NIL; }
+    drop list_truncate(@e.sigs, o.from);
+    e.depth = e.depth - 1i64;
+    pass NIL;
+};
+
+// The common entries of an a{sv}: a name, and one value.
+func:entry = NIL(FrameEncoder->:e, string:key, string:type) never fails { drop open_pair(e); drop put_text(e, key); drop open_variant(e, string_bytes(type)); pass NIL; };
+func:entry_ends = NIL(FrameEncoder->:e) never fails { drop close_variant(e); drop close_pair(e); pass NIL; };
+pub func:put_text_entry = NIL(FrameEncoder->:e, string:key, fixed uint8[]:v) never fails { drop entry(e, key, "s"); drop put_string(e, v); drop entry_ends(e); pass NIL; };
+pub func:put_bool_entry = NIL(FrameEncoder->:e, string:key, bool:v) never fails { drop entry(e, key, "b"); drop put_bool(e, v); drop entry_ends(e); pass NIL; };
+pub func:put_uint32_entry = NIL(FrameEncoder->:e, string:key, uint32:v) never fails { drop entry(e, key, "u"); drop put_uint32(e, v); drop entry_ends(e); pass NIL; };
+
+// Whether this is a body that can be sent.
+pub func:frame_is_good = bool(FrameEncoder->:e) never fails {
+    if (e.depth != 0i64) { drop wrong(e, EncodeFault.Open); }
+    if ((e.signature.count > MOST_SIGNATURE) || (e.bytes.count > SPEC_MOST_MSG)) { drop wrong(e, EncodeFault.TooLong); }
+    pass (e.fault == EncodeFault.None);
+};
+
+// --- Whole messages
+
+// What a message says of itself. Texts that are empty are left out.
+pub struct:MessageHead = {
+    int64:type;                     // MSG_...
+    int64:flags;
+    uint32:serial;
+    uint32:reply_serial;            // 0 for none
+    string:path; string:interface; string:member; string:error_name; string:destination;
+};
+
+func:head_text = NIL(FrameEncoder->:e, uint8:field, uint8:type, fixed uint8[]:t) never fails {
+    if (t.len == 0i64) { pass NIL; }
+    drop pad(e, 8i64);
+    drop raw_byte(e, field);
+    drop raw_byte(e, 1u8);
+    drop raw_byte(e, type);
+    drop raw_byte(e, 0u8);
+    if (type == 103u8) { drop raw_byte(e, t.len =>! uint8); } else { drop raw_number(e, t.len =>! uint64, 4i64); }
+    drop raw_text(e, t);
+    pass NIL;
+};
+func:head_number = NIL(FrameEncoder->:e, uint8:field, uint32:v) never fails {
+    if (v == 0u32) { pass NIL; }
+    drop pad(e, 8i64);
+    drop raw_byte(e, field);
+    drop raw_byte(e, 1u8);
+    drop raw_byte(e, 117u8);
+    drop raw_byte(e, 0u8);
+    drop raw_number(e, v => uint64, 4i64);
+    pass NIL;
+};
+
+func:head_is_good = bool(MessageHead->:h) never fails {
+    bool:path = (string_byte_length(h.path) > 0i64);
+    bool:interface = (string_byte_length(h.interface) > 0i64);
+    bool:member = (string_byte_length(h.member) > 0i64);
+    bool:name = (string_byte_length(h.error_name) > 0i64);
+    if ((h.serial == 0u32) || (path && (!(raw validate_object_path(string_bytes(h.path))))) || (interface && (!(raw validate_interface_name(string_bytes(h.interface)))))) { pass false; }
+    if ((member && (!(raw validate_member_name(string_bytes(h.member))))) || (name && (!(raw validate_interface_name(string_bytes(h.error_name)))))) { pass false; }
+    if ((string_byte_length(h.destination) > 0i64) && (!(raw validate_bus_name(string_bytes(h.destination))))) { pass false; }
+    if (h.type == MSG_CALL) { pass (path && member); }
+    if (h.type == MSG_SIGNAL) { pass (path && interface && member); }
+    if (h.type == MSG_RETURN) { pass (h.reply_serial != 0u32); }
+    if (h.type == MSG_ERROR) { pass ((h.reply_serial != 0u32) && name); }
+    pass false;
+};
+
+// Writes a message with this body behind what is in `out` already, where a message has to begin at a multiple of 8 of its own. False, and nothing written, when it can't be one.
+pub func:encode_message = bool(FrameEncoder->:out, MessageHead->:h, FrameEncoder->:body) never fails {
+    if ((!(raw frame_is_good(body))) || (!(raw head_is_good(h))) || (body.bytes.count + 4096i64 > SPEC_MOST_MSG)) { pass false; }
+    drop reset_frame(out);
+    drop raw_byte(out, 108u8);
+    drop raw_byte(out, h.type =>! uint8);
+    drop raw_byte(out, (h.flags & 255i64) =>! uint8);
+    drop raw_byte(out, 1u8);
+    drop raw_number(out, body.bytes.count =>! uint64, 4i64);
+    drop raw_number(out, h.serial => uint64, 4i64);
+    drop raw_number(out, 0u64, 4i64);
+    drop head_text(out, 1u8, 111u8, string_bytes(h.path));
+    drop head_text(out, 2u8, 115u8, string_bytes(h.interface));
+    drop head_text(out, 3u8, 115u8, string_bytes(h.member));
+    drop head_text(out, 4u8, 115u8, string_bytes(h.error_name));
+    drop head_number(out, 5u8, h.reply_serial);
+    drop head_text(out, 6u8, 115u8, string_bytes(h.destination));
+    drop head_text(out, 8u8, 103u8, body.signature[0i64...body.signature.count]);
+    drop head_number(out, 9u8, body.fds.count =>! uint32);
+    int64:n = out.bytes.count - 16i64;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { out.bytes[12i64 + i] = ((n >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    drop pad(out, 8i64);
+    i = 0i64;
+    while (i < body.bytes.count) decreases (body.bytes.count - i) { drop list_push(@out.bytes, body.bytes[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < body.fds.count) decreases (body.fds.count - i) { drop list_push(@out.fds, body.fds[i]); i = i + 1i64; }
+    pass true;
+};

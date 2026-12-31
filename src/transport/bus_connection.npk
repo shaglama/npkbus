@@ -1,0 +1,1248 @@
+mod:bus_connection;
+
+// One connection to a bus. It starts nothing and waits for nothing: whoever owns it tells it when its socket is ready and what time it is, and takes what has happened from conn_next_event, one event after
+// the other. No function here looks at a clock.
+//     conn_open -> { conn_on_ready | conn_on_tick } -> conn_next_event until it says Nothing -> ... -> conn_close
+use "../contracts/types_errors.npk".*;
+use "../wire/signature_align.npk".*;
+use "../wire/marshaler.npk".*;
+use "../wire/demarshaler.npk".*;
+use "../wire/values.npk".*;
+use "../wire/introspect_xml_gen.npk".*;
+use "./address_sasl.npk".*;
+use "./scm_socket.npk".*;
+
+pub func:BUS_NAME = string() never fails { pass "org.freedesktop.DBus"; };
+pub func:BUS_PATH = string() never fails { pass "/org/freedesktop/DBus"; };
+
+// --- What the owner sees
+
+#[derive(Copy)]
+pub enum:ConnState = {
+    Handshake;          // being let in
+    Greeting;           // the bus is giving out a name. What is sent now waits until it has
+    Open;
+    Closed;             // for ever. A new connection is a new object
+};
+#[derive(Copy)]
+pub enum:CloseReason = {
+    None;
+    ByOwner;            // conn_close
+    Gone;               // the other side has closed it
+    TimedOut;           // nobody let us in in time
+    Rejected;           // the bus doesn't want us, or is another one than its address says
+    BadHandshake;       // it said something that a bus doesn't say
+    BadMessage;         // conn_fault says what was wrong with it
+    LostDescriptors;    // more came with a message than there was room for
+    NoDescriptors;      // the bus passes none, and some were to be sent
+};
+#[derive(Copy)]
+pub enum:BusEventKind = {
+    Nothing;            // for now
+    Connected;          // conn_name says who we are
+    Reply;              // to the call `id`: `good`, or an error whose name is m.error_name
+    CallTimedOut;       // nobody has answered the call `id`, and an answer that still comes is thrown away
+    CallLost;           // nor will anybody: the connection is gone
+    Signal;             // that the match `id` listens to
+    MethodCall;         // of the object `id`. It is answered with `call`
+    PropertyGet;        // three calls that an object with interfaces gets for its properties, `part` of its interface `place`
+    PropertySet;        // `value` is at the variant
+    PropertyGetAll;
+    NameOwner;          // of the watch `id`: somebody else has the name now, whom conn_owner tells
+    NameAcquired;       // `part` is the name
+    NameLost;
+    MatchRefused;       // the bus doesn't take the match `id`: it has too many
+    Disconnected;       // conn_reason says why
+};
+// What has happened. Its places are parts of conn_bytes, which stay until conn_next_event, conn_on_ready or conn_close is called again.
+#[derive(Copy)]
+pub struct:BusEvent = {
+    BusEventKind:kind;
+    int64:id;
+    InboundCallId:call;
+    bool:good;
+    int64:place;                // which of the object's interfaces was called, from 0 on; -1 when it has none of its own
+    Span:part;
+    BusMessage:m;
+    ValueReader:value;          // at the first value of the body
+};
+fixed ValueReader:NO_VALUES = ValueReader{ at: 0i64, stop: 0i64, big: false };
+fixed BusMessage:NO_BODY = BusMessage{ fault: WireFault.None, type: 0i64, flags: 0i64, serial: 0u32, reply_serial: 0u32, path: NO_SPAN, interface: NO_SPAN, member: NO_SPAN, error_name: NO_SPAN,
+                                       destination: NO_SPAN, sender: NO_SPAN, signature: NO_SPAN, fds: 0i64, body_at: 0i64, body_bytes: 0i64, bytes: 0i64, big: false };
+pub fixed BusEvent:NO_EVENT = BusEvent{ kind: BusEventKind.Nothing, id: 0i64, call: InboundCallId{ id: 0i64 }, good: false, place: -1i64, part: NO_SPAN, m: NO_BODY, value: NO_VALUES };
+
+// Which signals somebody wants. An empty text matches everything.
+pub struct:MatchRule = {
+    string:sender;              // a name on the bus. Of a well-known one the signals count that its owner sends
+    string:path;
+    string:path_namespace;      // this path and everything below it
+    string:interface;
+    string:member;
+    string:arg0;                // the first value, when that is a text
+};
+pub func:match_rule = MatchRule(string:sender, string:path, string:interface, string:member) never fails {
+    pass MatchRule{ sender: string_concat(sender, ""), path: string_concat(path, ""), path_namespace: "", interface: string_concat(interface, ""), member: string_concat(member, ""), arg0: "" };
+};
+
+// --- What it keeps
+
+#[derive(Copy)]
+enum:Asked = { User; Hello; Owner; Rule; };          // who wants the answer to a call
+struct:Pending = {
+    bool:used; int64:turn;                  // how often this place has been used: a number of an earlier call finds nothing
+    Asked:by; int64:thing;                  // the watch or the match that it is about
+    uint32:serial;
+    int64:until;
+    string:to;                              // who has to answer: a unique name, the bus, or "" for the owner of a watched name
+    int64:watch;
+    string:was;                             // who had that name before its owner now, after the call was made
+    bool:expired;
+};
+struct:Watch = {
+    bool:used; int64:turn;
+    int64:users;                            // that asked for it. Without one it is only here for calls and matches
+    string:name; string:owner;
+    bool:known;                             // whether the bus has said anything about it
+};
+struct:Match = { bool:used; int64:turn; MatchRule:rule; string:text; int64:watch; };
+struct:Interface = { int64:object; string:name; string:members; };
+struct:Object = { bool:used; int64:turn; string:path; bool:subtree; int64:interfaces; };
+struct:Inbound = { bool:used; int64:turn; uint32:serial; string:sender; };
+#[derive(Copy)]
+struct:Outgoing = { int64:left; int64:fds; bool:begun; };          // bytes of one message that wait, and its descriptors
+
+pub struct:BusConnection = {
+    int32:socket; bool:ending;              // the other side has closed it, and what it said before isn't heard yet
+    ConnState:state;
+    CloseReason:reason; bool:told;          // that it is closed
+    WireFault:fault;
+    BusLimits:limits;
+    int64:now;                              // as far as it has been told
+    int64:handshake_until;
+    SaslHandshakeState:sasl; List<uint8>:lines; int64:lines_sent;
+    string:name;
+    // What came: got[got_at...got_end], and first of it the message of the last event
+    buffer:got; int64:got_at; int64:got_end;
+    List<int32>:got_fds; int64:fds_at;
+    BusMessage:m; int64:held;               // that message, and its bytes
+    bool:matching; int64:match_at;          // whether somebody may still want this signal
+    int64:left;                             // messages that are taken in before the owner's turn
+    // What goes: out[out_at...out_end], as `queue` divides it
+    buffer:out; int64:out_at; int64:out_end;
+    List<Outgoing>:queue; int64:queue_at;
+    List<int32>:out_fds; int64:out_fds_at;
+    FrameEncoder:work;
+    uint32:serial;
+    // Tables. A place that is free is used again
+    List<Pending>:calls; int64:calls_open; int64:calls_to_tell;
+    List<Watch>:watches;
+    List<Match>:matches; int64:matches_open;
+    List<Object>:objects; List<Interface>:interfaces;
+    List<Inbound>:inbound; int64:inbound_open;
+    // Counts, for tests and for whoever looks for a fault
+    int64:refused_replies;                  // answers to nothing, or from somebody who wasn't asked
+    int64:unwanted_signals;
+    int64:refused_calls;
+};
+
+fixed int64:PLACES = 65536i64;              // in a table: a number is turn * PLACES + place + 1
+func:number = int64(int64:turn, int64:place) pure never fails { pass ((turn * PLACES) + place + 1i64); };
+func:place_of = int64(int64:id) pure never fails { pass (is (id <= 0i64) : -1i64 : (id - 1i64) % PLACES); };
+func:turn_of = int64(int64:id) pure never fails { pass ((id - 1i64) / PLACES); };
+func:own = string(string:t) never fails { pass string_concat(t, ""); };
+func:own_bytes = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+func:is_name = bool(string:a, fixed uint8[]:b) never fails { pass (raw same_bytes(string_bytes(a), b)); };
+func:is_empty = bool(string:t) never fails { pass (string_byte_length(t) == 0i64); };
+
+// --- Opening and closing
+
+// Takes over a socket that is connected already.
+pub func:conn_on_socket = BusConnection(int32:socket, BusAddress:a, BusLimits:limits, int64:now_ns) never fails {
+    List<uint8>:lines = raw list_init::<uint8>(64i64);
+    SaslHandshakeState:sasl = raw begin_sasl(@lines, raw user_number(), a);
+    BusConnection:c = BusConnection{
+        socket: socket, ending: false, state: ConnState.Handshake, reason: CloseReason.None, told: false, fault: WireFault.None, limits: limits, now: now_ns, handshake_until: now_ns + limits.handshake_ns,
+        sasl: sasl, lines: move(lines), lines_sent: 0i64, name: "",
+        got: buffer_new(4096i64), got_at: 0i64, got_end: 0i64, got_fds: raw list_init::<int32>(1i64), fds_at: 0i64, m: NO_BODY, held: 0i64, matching: false, match_at: 0i64, left: limits.max_msgs_per_ready,
+        out: buffer_new(4096i64), out_at: 0i64, out_end: 0i64, queue: raw list_init::<Outgoing>(16i64), queue_at: 0i64, out_fds: raw list_init::<int32>(1i64), out_fds_at: 0i64,
+        work: raw frame_encoder(), serial: 0u32,
+        calls: raw list_init::<Pending>(8i64), calls_open: 0i64, calls_to_tell: 0i64, watches: raw list_init::<Watch>(4i64), matches: raw list_init::<Match>(8i64), matches_open: 0i64,
+        objects: raw list_init::<Object>(2i64), interfaces: raw list_init::<Interface>(2i64), inbound: raw list_init::<Inbound>(4i64), inbound_open: 0i64,
+        refused_replies: 0i64, unwanted_signals: 0i64, refused_calls: 0i64 };
+    // The first message that a bus accepts. It is sent as soon as we are let in, and everything else after its answer
+    MessageHead:h = raw call_head(raw BUS_NAME(), raw BUS_PATH(), raw BUS_NAME(), "Hello");
+    FrameEncoder:nothing = raw frame_encoder();
+    int64:hello = send_call(@c, @h, @nothing, Asked.Hello, 0i64, NEVER_NS) ?| 0i64;
+    pass (move(c));
+};
+pub func:conn_open = BusConnection(BusAddress:a, BusLimits:limits, int64:now_ns) {
+    int32:socket = relay connect_bus_socket(a.name[0i64...a.name_len], a.abstract);
+    pass (raw conn_on_socket(socket, a, limits, now_ns));
+};
+// The first bus of a list of addresses that is there.
+pub func:conn_open_any = BusConnection(string:addresses, BusLimits:limits, int64:now_ns) {
+    if (raw is_empty(addresses)) { fail EBusNoBus; }
+    string:runtime = raw own_variable("XDG_RUNTIME_DIR");
+    List<BusAddress>:all = relay parse_bus_address(string_bytes(addresses), string_bytes(runtime));
+    int64:i = 0i64;
+    while (i < all.count) decreases (all.count - i) {
+        BusAddress:a = all[i];
+        i = i + 1i64;
+        Result<int32>:s = connect_bus_socket(a.name[0i64...a.name_len], a.abstract);
+        int32:socket = s ?| -1i32;
+        if (socket >= 0i32) { pass (raw conn_on_socket(socket, a, limits, now_ns)); }
+    }
+    fail EBusNoBus;
+};
+
+func:close_list = NIL(List<int32>->:files, int64:from) never fails {
+    int64:i = is (from < 0i64) : 0i64 : from;
+    int64:n = files.count;
+    while (i < n) decreases (n - i) { drop close_file((<-files)[i]); i = i + 1i64; }
+    drop list_clear(files);
+    pass NIL;
+};
+// The end, whatever the reason. Everything that waits for an answer gets told so.
+func:give_up = NIL(BusConnection->:c, CloseReason:why) never fails {
+    if (c.state == ConnState.Closed) { pass NIL; }
+    c.state = ConnState.Closed;
+    c.reason = why;
+    drop close_file(c.socket);
+    c.socket = -1i32;
+    drop close_list(@c.got_fds, c.fds_at);
+    drop close_list(@c.out_fds, c.out_fds_at);
+    c.fds_at = 0i64;
+    c.out_fds_at = 0i64;
+    c.got_at = 0i64; c.got_end = 0i64; c.held = 0i64;
+    c.out_at = 0i64; c.out_end = 0i64;
+    c.matching = false;
+    drop list_clear(@c.queue);
+    c.queue_at = 0i64;
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) {
+        if (c.calls[i].used) { if (c.calls[i].by == Asked.User) { if (!c.calls[i].expired) { c.calls_to_tell = c.calls_to_tell + 1i64; } } else { drop free_call(c, i); } }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// What is still to be sent isn't. The last events are CallLost for every open call, and Disconnected.
+pub func:conn_close = NIL(BusConnection->:c) never fails { drop give_up(c, CloseReason.ByOwner); pass NIL; };
+
+pub func:conn_state = ConnState(BusConnection->:c) never fails { pass c.state; };
+pub func:conn_reason = CloseReason(BusConnection->:c) never fails { pass c.reason; };
+pub func:conn_fault = WireFault(BusConnection->:c) never fails { pass c.fault; };
+pub func:conn_name = string(BusConnection->:c) never fails { pass (raw own(c.name)); };                // like :1.42, or "" before Connected
+pub func:conn_takes_fds = bool(BusConnection->:c) never fails { pass ((c.sasl.phase == SaslPhase.Done) && c.sasl.takes_fds); };
+
+// --- For the owner's loop
+
+pub func:conn_descriptor = int32(BusConnection->:c) never fails { pass c.socket; };           // -1 when it is closed
+
+// How many messages may go now, from queue_at on.
+func:sendable = int64(BusConnection->:c) never fails {
+    int64:n = c.queue.count - c.queue_at;
+    if (c.state == ConnState.Open) { pass n; }
+    pass (is ((c.state == ConnState.Greeting) && (c.queue_at == 0i64) && (n > 0i64)) : 1i64 : 0i64);
+};
+// 1 to be told when something can be read, and 4 when something can be written, as epoll has them.
+pub func:conn_wanted_events = int32(BusConnection->:c) never fails {
+    if (c.state == ConnState.Closed) { pass 0i32; }
+    pass (is ((c.lines_sent < c.lines.count) || ((raw sendable(c)) > 0i64)) : 5i32 : 1i32);
+};
+
+func:whole_message = bool(BusConnection->:c) never fails {
+    if ((c.state == ConnState.Handshake) || (c.state == ConnState.Closed)) { pass false; }
+    int64:from = c.got_at + c.held;
+    if ((from < 0i64) || (from > c.got_end) || (c.got_end > c.got.len)) { pass false; }
+    int64:n = raw message_bytes(c.got[from...c.got_end], c.limits.max_msg_bytes);
+    pass ((n < 0i64) || ((n > 0i64) && (n <= c.got_end - from)));
+};
+// When conn_on_tick has to be called at the latest; NEVER_NS when nothing is waited for. That is at once while there are messages that have come and weren't looked at yet.
+pub func:conn_next_deadline = int64(BusConnection->:c) never fails {
+    if ((c.calls_to_tell > 0i64) || ((c.state == ConnState.Closed) && (!c.told))) { pass c.now; }
+    if (c.state == ConnState.Closed) { pass NEVER_NS; }
+    if (c.ending || (raw whole_message(c))) { pass c.now; }
+    int64:first = is (c.state == ConnState.Open) : NEVER_NS : c.handshake_until;
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) { if (c.calls[i].used && (c.calls[i].until < first)) { first = c.calls[i].until; } i = i + 1i64; }
+    pass first;
+};
+func:hear_time = NIL(BusConnection->:c, int64:now_ns) never fails { if (now_ns > c.now) { c.now = now_ns; } c.left = c.limits.max_msgs_per_ready; pass NIL; };
+
+pub func:conn_on_tick = NIL(BusConnection->:c, int64:now_ns) never fails {
+    drop hear_time(c, now_ns);
+    if (c.state == ConnState.Closed) { pass NIL; }
+    if ((c.state != ConnState.Open) && (c.now >= c.handshake_until)) { drop give_up(c, CloseReason.TimedOut); pass NIL; }
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) {
+        if (c.calls[i].used) {
+            if ((!c.calls[i].expired) && (c.calls[i].until <= c.now)) {
+                if (c.calls[i].by == Asked.User) { c.calls[i].expired = true; c.calls_to_tell = c.calls_to_tell + 1i64; } else { drop free_call(c, i); }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Sends what can be sent now. conn_on_ready does the same.
+pub func:conn_flush = NIL(BusConnection->:c) never fails {
+    while ((c.state != ConnState.Closed) && (c.lines_sent < c.lines.count)) unbounded {
+        SocketStep:s = raw sendmsg_with_fds(c.socket, c.lines[c.lines_sent...c.lines.count], c.out_fds[0i64...0i64]);
+        if (s.state == SocketState.Later) { pass NIL; }
+        if (s.state != SocketState.Moved) { drop give_up(c, CloseReason.Gone); pass NIL; }
+        c.lines_sent = c.lines_sent + s.bytes;
+    }
+    while ((c.state != ConnState.Closed) && ((raw sendable(c)) > 0i64)) unbounded {
+        // Messages without descriptors go together. Those of one that has some go with its first byte
+        int64:most = raw sendable(c);
+        Outgoing:first = c.queue[c.queue_at];
+        int64:files = is (first.begun) : 0i64 : first.fds;
+        int64:bytes = first.left;
+        int64:n = 1i64;
+        while ((n < most) && (bytes < 262144i64)) decreases (most - n) {
+            Outgoing:q = c.queue[c.queue_at + n];
+            if (q.fds > 0i64) { break; }
+            bytes = bytes + q.left;
+            n = n + 1i64;
+        }
+        if ((files > 0i64) && (!c.sasl.takes_fds)) { drop give_up(c, CloseReason.NoDescriptors); pass NIL; }
+        SocketStep:s = raw sendmsg_with_fds(c.socket, c.out[c.out_at...(c.out_at + bytes)], c.out_fds[c.out_fds_at...(c.out_fds_at + files)]);
+        if (s.state == SocketState.Later) { pass NIL; }
+        if ((s.state != SocketState.Moved) || (s.bytes < 1i64)) { drop give_up(c, CloseReason.Gone); pass NIL; }
+        if (files > 0i64) {
+            int64:k = 0i64;
+            while (k < files) decreases (files - k) { drop close_file(c.out_fds[c.out_fds_at + k]); k = k + 1i64; }
+            c.out_fds_at = c.out_fds_at + files;
+        }
+        c.out_at = c.out_at + s.bytes;
+        int64:gone = s.bytes;
+        while (gone > 0i64) unbounded {
+            Outgoing:q = c.queue[c.queue_at];
+            q.begun = true;
+            if (gone >= q.left) { gone = gone - q.left; q.left = 0i64; c.queue[c.queue_at] = q; c.queue_at = c.queue_at + 1i64; } else { q.left = q.left - gone; gone = 0i64; c.queue[c.queue_at] = q; }
+        }
+        if (c.queue_at == c.queue.count) {
+            // Until the bus has answered the first message, the place where that was says that nothing else may go
+            if (c.state == ConnState.Open) { drop list_clear(@c.queue); c.queue_at = 0i64; }
+            c.out_at = 0i64;
+            c.out_end = 0i64;
+            if (c.out.len > 1048576i64) { c.out = buffer_new(65536i64); }
+            drop list_clear(@c.out_fds);
+            c.out_fds_at = 0i64;
+        }
+    }
+    pass NIL;
+};
+
+func:move_down = NIL(uint8[]:b, int64:from, int64:n) never fails { int64:i = 0i64; while (i < n) decreases (n - i) { b[i] = b[from + i]; i = i + 1i64; } pass NIL; };
+func:copy_into = NIL(uint8[]:to, fixed uint8[]:from) never fails {
+    if (to.len < from.len) { pass NIL; }
+    uint8[]:t = to[0i64...from.len];
+    int64:i = 0i64;
+    while (i < from.len) decreases (from.len - i) { t[i] = from[i]; i = i + 1i64; }
+    pass NIL;
+};
+func:twice = int64(int64:have, int64:needed) pure never fails {
+    int64:n = is (have < 4096i64) : 4096i64 : have;
+    int64:k = 0i64;
+    while ((n < needed) && (k < 40i64)) decreases (40i64 - k) { n = 2i64 * n; k = k + 1i64; }
+    pass n;
+};
+// Room for so many bytes more behind what has come.
+func:make_room = NIL(BusConnection->:c, int64:more) never fails {
+    if (c.got.len - c.got_end >= more) { pass NIL; }
+    int64:n = c.got_end - c.got_at;
+    if ((c.got_at > 0i64) && (c.got.len - n >= more)) { drop move_down(c.got[0i64...c.got.len], c.got_at, n); }
+    else {
+        buffer:larger = buffer_new(raw twice(c.got.len, n + more));
+        drop copy_into(larger[0i64...larger.len], c.got[c.got_at...c.got_end]);
+        c.got = move(larger);
+    }
+    c.got_at = 0i64;
+    c.got_end = n;
+    pass NIL;
+};
+
+fixed int64:READ_BYTES = 65536i64;
+fixed int64:MOST_AHEAD = 262144i64;         // that wait to be looked at. More stays in the socket, and holds up whoever sends
+fixed int64:MOST_FDS_AHEAD = 64i64;
+
+func:hear_handshake = NIL(BusConnection->:c) never fails {
+    int64:n = raw step_sasl_handshake(@c.sasl, c.got[c.got_at...c.got_end], @c.lines);
+    c.got_at = c.got_at + n;
+    pick (c.sasl.phase) {
+        (SaslPhase.Done) { c.state = ConnState.Greeting; },
+        (SaslPhase.Rejected) { drop give_up(c, CloseReason.Rejected); },
+        (SaslPhase.Broken) { drop give_up(c, CloseReason.BadHandshake); },
+        (*) { }
+    }
+    pass NIL;
+};
+
+// The socket can be read or written. What comes of it are events.
+pub func:conn_on_ready = NIL(BusConnection->:c, bool:readable, bool:writable, int64:now_ns) never fails {
+    drop hear_time(c, now_ns);
+    drop let_go(c);
+    if (writable) { drop conn_flush(c); }
+    bool:more = (readable && (!c.ending));
+    int64:rounds = 0i64;
+    while (more && (c.state != ConnState.Closed) && (rounds < 64i64)) decreases (64i64 - rounds) {
+        rounds = rounds + 1i64;
+        if (((c.got_end - c.got_at > MOST_AHEAD) || (c.got_fds.count - c.fds_at >= MOST_FDS_AHEAD)) && (raw whole_message(c))) { pass NIL; }
+        // A long message comes into its place at once
+        int64:next = c.got_at + c.held;
+        int64:whole = is (c.state == ConnState.Handshake) : 0i64 : (raw message_bytes(c.got[next...c.got_end], c.limits.max_msg_bytes));
+        int64:missing = whole - (c.got_end - next);
+        int64:ask = is (missing > READ_BYTES) : missing : READ_BYTES;
+        drop make_room(c, is (c.state == ConnState.Handshake) : 4096i64 : ask);
+        SocketStep:s = raw recvmsg_with_fds(c.socket, c.got[c.got_end...c.got.len], @c.got_fds);
+        pick (s.state) {
+            (SocketState.Moved) { c.got_end = c.got_end + s.bytes; },
+            (SocketState.Later) { more = false; },
+            (SocketState.Broken) { drop give_up(c, CloseReason.LostDescriptors); },
+            (SocketState.Gone) {
+                // Whoever closes may have said something before
+                if (raw whole_message(c)) { c.ending = true; pass NIL; }
+                drop give_up(c, CloseReason.Gone);
+            }
+        }
+        if (c.state == ConnState.Handshake) { drop hear_handshake(c); }
+        if ((c.got_fds.count - c.fds_at > c.limits.max_fds) && (c.state != ConnState.Closed)) { if (!(raw whole_message(c))) { drop give_up(c, CloseReason.LostDescriptors); } }
+    }
+    if ((c.state != ConnState.Closed) && (c.lines_sent < c.lines.count)) { drop conn_flush(c); }
+    pass NIL;
+};
+
+// --- Sending
+
+pub func:call_head = MessageHead(string:destination, string:path, string:interface, string:member) never fails {
+    pass MessageHead{ type: MSG_CALL, flags: 0i64, serial: 0u32, reply_serial: 0u32, path: raw own(path), interface: raw own(interface), member: raw own(member), error_name: "", destination: raw own(destination) };
+};
+pub func:signal_head = MessageHead(string:path, string:interface, string:member) never fails {
+    pass MessageHead{ type: MSG_SIGNAL, flags: 0i64, serial: 0u32, reply_serial: 0u32, path: raw own(path), interface: raw own(interface), member: raw own(member), error_name: "", destination: "" };
+};
+
+// Whether nothing of what these limits allow would be left after so many bytes more. What the library says for itself may go a little over them, so that it doesn't end in the middle.
+func:queue_is_full = bool(BusConnection->:c, int64:bytes) never fails {
+    pass ((c.out_end - c.out_at + bytes > c.limits.max_send_queue_bytes) || (c.queue.count - c.queue_at >= c.limits.max_send_queue_msgs));
+};
+// Bytes that wait to be sent.
+pub func:conn_queued_bytes = int64(BusConnection->:c) never fails { pass (c.out_end - c.out_at); };
+
+// Queues a message with the body in `b`, and gives it a number.
+func:queue_message = uint32(BusConnection->:c, MessageHead->:h, FrameEncoder->:b, bool:strict) {
+    if (c.state == ConnState.Closed) { fail EBusDisconnected; }
+    if ((b.fds.count > c.limits.max_fds) || (b.fds.count > MOST_FDS)) { fail EBusBadUse; }
+    c.serial = is (c.serial == 4294967295u32) : 1u32 : c.serial + 1u32;
+    h.serial = c.serial;
+    if (!(raw encode_message(@c.work, h, b))) { fail EBusBadUse; }
+    int64:n = c.work.bytes.count;
+    if (n > c.limits.max_msg_bytes) { fail EBusBadUse; }
+    if (raw queue_is_full(c, n)) { if (strict || (c.out_end - c.out_at > 2i64 * c.limits.max_send_queue_bytes)) { fail EBusSendQueueFull; } }
+    // Descriptors of our own, for the caller may close theirs at once
+    int64:k = 0i64;
+    while (k < b.fds.count) decreases (b.fds.count - k) {
+        int32:copy = raw copy_file(b.fds[k]);
+        if (copy < 0i32) {
+            while (k > 0i64) decreases k { k = k - 1i64; int32:last = list_pop(@c.out_fds) ?| -1i32; drop close_file(last); }
+            fail EBusBadUse;
+        }
+        drop list_push(@c.out_fds, copy);
+        k = k + 1i64;
+    }
+    if (c.out.len - c.out_end < n) {
+        int64:waiting = c.out_end - c.out_at;
+        if (c.out.len - waiting >= n + waiting) { drop move_down(c.out[0i64...c.out.len], c.out_at, waiting); }
+        else {
+            buffer:larger = buffer_new(raw twice(c.out.len, waiting + n));
+            drop copy_into(larger[0i64...larger.len], c.out[c.out_at...c.out_end]);
+            c.out = move(larger);
+        }
+        c.out_at = 0i64;
+        c.out_end = waiting;
+    }
+    drop copy_into(c.out[c.out_end...(c.out_end + n)], c.work.bytes[0i64...n]);
+    c.out_end = c.out_end + n;
+    if ((c.queue_at > 1024i64) && (2i64 * c.queue_at > c.queue.count)) {
+        int64:i = 0i64;
+        int64:rest = c.queue.count - c.queue_at;
+        while (i < rest) decreases (rest - i) { Outgoing:q = c.queue[c.queue_at + i]; c.queue[i] = q; i = i + 1i64; }
+        drop list_truncate(@c.queue, rest);
+        c.queue_at = 0i64;
+    }
+    drop list_push(@c.queue, Outgoing{ left: n, fds: b.fds.count, begun: false });
+    pass h.serial;
+};
+
+func:free_call = NIL(BusConnection->:c, int64:i) never fails {
+    if (c.calls[i].by == Asked.User) { c.calls_open = c.calls_open - 1i64; }
+    c.calls[i].used = false;
+    c.calls[i].expired = false;
+    c.calls[i].to = "";
+    c.calls[i].was = "";
+    c.calls[i].turn = c.calls[i].turn + 1i64;
+    pass NIL;
+};
+func:new_call = int64(BusConnection->:c) never fails {
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) { if (!c.calls[i].used) { pass i; } i = i + 1i64; }
+    drop list_push(@c.calls, Pending{ used: false, turn: 0i64, by: Asked.User, thing: 0i64, serial: 0u32, until: 0i64, to: "", watch: -1i64, was: "", expired: false });
+    pass (c.calls.count - 1i64);
+};
+// Queues a call and remembers it.
+func:send_call = int64(BusConnection->:c, MessageHead->:h, FrameEncoder->:body, Asked:by, int64:thing, int64:until) {
+    fixed uint8[]:to = string_bytes(h.destination);
+    int64:watch = -1i64;
+    bool:watched = ((!(raw is_unique_name(to))) && (!(raw is_text(to, raw BUS_NAME()))));
+    if (watched) { watch = relay watch_for(c, h.destination); }
+    uint32:serial = relay queue_message(c, h, body, by == Asked.User);
+    int64:i = raw new_call(c);
+    c.calls[i].used = true;
+    c.calls[i].by = by;
+    c.calls[i].thing = thing;
+    c.calls[i].serial = serial;
+    c.calls[i].until = until;
+    c.calls[i].watch = watch;
+    c.calls[i].to = is (watched) : "" : (raw own(h.destination));
+    if (by == Asked.User) { c.calls_open = c.calls_open + 1i64; }
+    pass (raw number(c.calls[i].turn, i));
+};
+
+// Calls somebody. `h` is a call_head, with flags if there are some, and `body` its values. `deadline_ns`: until when an answer is waited for, and 0 for the usual time. A call that wants no answer
+// (FLAG_NO_REPLY) has the number 0. When it fails nothing was sent.
+pub func:call_async = CallId(BusConnection->:c, MessageHead->:h, FrameEncoder->:body, int64:deadline_ns) {
+    if (c.state == ConnState.Closed) { fail EBusDisconnected; }
+    if ((h.type != MSG_CALL) || (!(raw validate_bus_name(string_bytes(h.destination)))) || (!(raw frame_is_good(body)))) { fail EBusBadUse; }
+    if ((h.flags & FLAG_NO_REPLY) != 0i64) { uint32:none = relay queue_message(c, h, body, true); pass CallId{ id: 0i64 }; }
+    if (c.calls_open >= c.limits.max_pending_calls) { fail EBusTooManyPending; }
+    if (raw queue_is_full(c, body.bytes.count)) { fail EBusSendQueueFull; }
+    int64:id = relay send_call(c, h, body, Asked.User, 0i64, is (deadline_ns == 0i64) : c.now + c.limits.call_ns : deadline_ns);
+    pass CallId{ id: id };
+};
+// Doesn't wait for it any more. An answer that comes is thrown away.
+pub func:forget_call = NIL(BusConnection->:c, CallId:id) never fails {
+    int64:i = raw place_of(id.id);
+    if ((i < 0i64) || (i >= c.calls.count)) { pass NIL; }
+    if (c.calls[i].used && (c.calls[i].by == Asked.User) && (c.calls[i].turn == (raw turn_of(id.id)))) {
+        if (c.calls[i].expired || (c.state == ConnState.Closed)) { c.calls_to_tell = c.calls_to_tell - 1i64; }
+        drop free_call(c, i);
+    }
+    pass NIL;
+};
+// `h` is a signal_head, to one program only when it has a destination.
+pub func:emit_signal = NIL(BusConnection->:c, MessageHead->:h, FrameEncoder->:body) {
+    if (h.type != MSG_SIGNAL) { fail EBusBadUse; }
+    uint32:none = relay queue_message(c, h, body, true);
+    pass NIL;
+};
+
+func:answer = NIL(BusConnection->:c, InboundCallId:call, MessageHead->:h, FrameEncoder->:body) {
+    if (call.id == 0i64) { pass NIL; }                  // whoever called doesn't want to know
+    int64:i = raw place_of(call.id);
+    if ((i < 0i64) || (i >= c.inbound.count)) { fail EBusBadUse; }
+    if ((!c.inbound[i].used) || (c.inbound[i].turn != (raw turn_of(call.id)))) { fail EBusBadUse; }
+    h.reply_serial = c.inbound[i].serial;
+    h.destination = raw own(c.inbound[i].sender);
+    h.flags = FLAG_NO_REPLY;
+    uint32:none = relay queue_message(c, h, body, true);
+    drop free_inbound(c, i);
+    pass NIL;
+};
+func:free_inbound = NIL(BusConnection->:c, int64:i) never fails {
+    c.inbound[i].used = false;
+    c.inbound[i].turn = c.inbound[i].turn + 1i64;
+    c.inbound[i].sender = "";
+    c.inbound_open = c.inbound_open - 1i64;
+    pass NIL;
+};
+// Answers a call, once.
+pub func:reply_return = NIL(BusConnection->:c, InboundCallId:call, FrameEncoder->:body) {
+    MessageHead:h = raw call_head("", "", "", "");
+    h.type = MSG_RETURN;
+    relay answer(c, call, @h, body);
+    pass NIL;
+};
+// `name`: like org.freedesktop.DBus.Error.Failed. `text` is for people.
+pub func:reply_error = NIL(BusConnection->:c, InboundCallId:call, string:name, string:text) {
+    MessageHead:h = raw call_head("", "", "", "");
+    h.type = MSG_ERROR;
+    h.error_name = raw own(name);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, text);
+    relay answer(c, call, @h, @b);
+    pass NIL;
+};
+
+// --- Who has a name
+
+func:find_watch = int64(BusConnection->:c, fixed uint8[]:name) never fails {
+    int64:i = 0i64;
+    while (i < c.watches.count) decreases (c.watches.count - i) { if (c.watches[i].used) { if (raw is_name(c.watches[i].name, name)) { pass i; } } i = i + 1i64; }
+    pass -1i64;
+};
+func:watch_is_needed = bool(BusConnection->:c, int64:w) never fails {
+    if (c.watches[w].users > 0i64) { pass true; }
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) { if (c.calls[i].used && (c.calls[i].watch == w)) { pass true; } i = i + 1i64; }
+    i = 0i64;
+    while (i < c.matches.count) decreases (c.matches.count - i) { if (c.matches[i].used && (c.matches[i].watch == w)) { pass true; } i = i + 1i64; }
+    pass false;
+};
+func:tell_bus = NIL(BusConnection->:c, string:member, string:text, Asked:by, int64:thing) {
+    MessageHead:h = raw call_head(raw BUS_NAME(), raw BUS_PATH(), raw BUS_NAME(), member);
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, text);
+    int64:id = relay send_call(c, @h, @b, by, thing, c.now + c.limits.call_ns);
+    pass NIL;
+};
+func:owner_rule = string(string:name) never fails {
+    pass string_concat("type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='", string_concat(name, "'"));
+};
+// The place of the watch of this name, which is made when there is none. From its rule on the bus tells every change, and the answer to the question is the owner of that moment.
+func:watch_for = int64(BusConnection->:c, string:name) {
+    int64:w = raw find_watch(c, string_bytes(name));
+    if (w >= 0i64) { pass w; }
+    int64:i = 0i64;
+    int64:free = -1i64;
+    int64:idle = -1i64;
+    while (i < c.watches.count) decreases (c.watches.count - i) {
+        if (!c.watches[i].used) { free = i; } else if (idle < 0i64) { if (!(raw watch_is_needed(c, i))) { idle = i; } }
+        i = i + 1i64;
+    }
+    if ((free < 0i64) && (c.watches.count >= c.limits.max_watches)) {
+        if (idle < 0i64) { fail EBusTooManyRules; }
+        relay tell_bus(c, "RemoveMatch", raw owner_rule(c.watches[idle].name), Asked.Rule, -1i64);
+        drop forget_watch(c, idle);
+        free = idle;
+    }
+    if (free < 0i64) {
+        drop list_push(@c.watches, Watch{ used: false, turn: 0i64, users: 0i64, name: "", owner: "", known: false });
+        free = c.watches.count - 1i64;
+    }
+    relay tell_bus(c, "AddMatch", raw owner_rule(name), Asked.Rule, -1i64);
+    c.watches[free].used = true;
+    c.watches[free].users = 0i64;
+    c.watches[free].name = raw own(name);
+    c.watches[free].owner = "";
+    c.watches[free].known = false;
+    int64:id = raw number(c.watches[free].turn, free);
+    relay tell_bus(c, "GetNameOwner", name, Asked.Owner, id);
+    pass free;
+};
+func:forget_watch = NIL(BusConnection->:c, int64:w) never fails {
+    c.watches[w].used = false;
+    c.watches[w].turn = c.watches[w].turn + 1i64;
+    c.watches[w].name = "";
+    c.watches[w].owner = "";
+    pass NIL;
+};
+// Tells by NameOwner who has a well-known name: first who has it now, and then every change.
+pub func:watch_name = NameWatchId(BusConnection->:c, string:well_known) {
+    if (c.state == ConnState.Closed) { fail EBusDisconnected; }
+    if ((!(raw validate_bus_name(string_bytes(well_known)))) || (raw is_unique_name(string_bytes(well_known)))) { fail EBusBadUse; }
+    int64:w = relay watch_for(c, well_known);
+    c.watches[w].users = c.watches[w].users + 1i64;
+    pass NameWatchId{ id: raw number(c.watches[w].turn, w) };
+};
+func:watch_place = int64(BusConnection->:c, NameWatchId:id) never fails {
+    int64:w = raw place_of(id.id);
+    if ((w < 0i64) || (w >= c.watches.count)) { pass -1i64; }
+    pass (is (c.watches[w].used && (c.watches[w].turn == (raw turn_of(id.id)))) : w : -1i64);
+};
+pub func:unwatch_name = NIL(BusConnection->:c, NameWatchId:id) never fails {
+    int64:w = raw watch_place(c, id);
+    if (w >= 0i64) { if (c.watches[w].users > 0i64) { c.watches[w].users = c.watches[w].users - 1i64; } }
+    pass NIL;
+};
+// The unique name of whoever has a watched name, or "".
+pub func:conn_owner = string(BusConnection->:c, NameWatchId:id) never fails {
+    int64:w = raw watch_place(c, id);
+    if (w < 0i64) { pass ""; }
+    pass (raw own(c.watches[w].owner));
+};
+
+// `flags`: 1 when others may take the name away, 2 to take it away from somebody who allows it, 4 not to wait for it. Its answer is a `u`: 1 it is ours, 2 it will be, 3 somebody else has it, 4 it was ours.
+pub func:request_name = CallId(BusConnection->:c, string:well_known, uint32:flags) {
+    MessageHead:h = raw call_head(raw BUS_NAME(), raw BUS_PATH(), raw BUS_NAME(), "RequestName");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, well_known);
+    drop put_uint32(@b, flags);
+    CallId:id = relay call_async(c, @h, @b, 0i64);
+    pass id;
+};
+pub func:release_name = CallId(BusConnection->:c, string:well_known) {
+    MessageHead:h = raw call_head(raw BUS_NAME(), raw BUS_PATH(), raw BUS_NAME(), "ReleaseName");
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, well_known);
+    CallId:id = relay call_async(c, @h, @b, 0i64);
+    pass id;
+};
+
+// --- Listening
+
+func:add_text = NIL(List<uint8>->:out, fixed uint8[]:t) never fails { int64:i = 0i64; while (i < t.len) decreases (t.len - i) { drop list_push(out, t[i]); i = i + 1i64; } pass NIL; };
+func:add_key = NIL(List<uint8>->:out, string:key, string:value) never fails {
+    if (raw is_empty(value)) { pass NIL; }
+    drop add_text(out, string_bytes(key));
+    fixed uint8[]:v = string_bytes(value);
+    int64:i = 0i64;
+    while (i < v.len) decreases (v.len - i) {
+        if (v[i] == 39u8) { drop add_text(out, string_bytes("'\\''")); } else { drop list_push(out, v[i]); }
+        i = i + 1i64;
+    }
+    drop list_push(out, 39u8);
+    pass NIL;
+};
+pub fixed int64:MOST_RULE_BYTES = 1024i64;
+// As the bus wants to have it.
+pub func:match_text = string(MatchRule->:r) never fails {
+    List<uint8>:t = raw list_init::<uint8>(128i64);
+    drop add_text(@t, string_bytes("type='signal'"));
+    drop add_key(@t, ",sender='", r.sender);
+    drop add_key(@t, ",path='", r.path);
+    drop add_key(@t, ",path_namespace='", r.path_namespace);
+    drop add_key(@t, ",interface='", r.interface);
+    drop add_key(@t, ",member='", r.member);
+    drop add_key(@t, ",arg0='", r.arg0);
+    pass (raw own_bytes(t[0i64...t.count]));
+};
+func:rule_is_good = bool(MatchRule->:r) never fails {
+    if ((!(raw is_empty(r.sender))) && (!(raw validate_bus_name(string_bytes(r.sender))))) { pass false; }
+    if ((!(raw is_empty(r.path))) && ((!(raw validate_object_path(string_bytes(r.path)))) || (!(raw is_empty(r.path_namespace))))) { pass false; }
+    if ((!(raw is_empty(r.path_namespace))) && (!(raw validate_object_path(string_bytes(r.path_namespace))))) { pass false; }
+    if ((!(raw is_empty(r.interface))) && (!(raw validate_interface_name(string_bytes(r.interface))))) { pass false; }
+    if ((!(raw is_empty(r.member))) && (!(raw validate_member_name(string_bytes(r.member))))) { pass false; }
+    pass (raw validate_utf8(string_bytes(r.arg0)));
+};
+func:same_rule = int64(BusConnection->:c, string:text, int64:but) never fails {
+    int64:i = 0i64;
+    while (i < c.matches.count) decreases (c.matches.count - i) { if (c.matches[i].used && (i != but)) { if (raw is_name(c.matches[i].text, string_bytes(text))) { pass i; } } i = i + 1i64; }
+    pass -1i64;
+};
+// From the next message that is sent on, signals like this come as events. Two who want the same are told both, though the bus only knows of one.
+pub func:add_match_rule = MatchId(BusConnection->:c, MatchRule->:r) {
+    if (c.state == ConnState.Closed) { fail EBusDisconnected; }
+    if (!(raw rule_is_good(r))) { fail EBusBadUse; }
+    if (c.matches_open >= c.limits.max_match_rules) { fail EBusTooManyRules; }
+    string:text = raw match_text(r);
+    if (string_byte_length(text) > MOST_RULE_BYTES) { fail EBusBadUse; }
+    if (raw queue_is_full(c, 0i64)) { fail EBusSendQueueFull; }
+    int64:watch = -1i64;
+    fixed uint8[]:from = string_bytes(r.sender);
+    if ((from.len > 0i64) && (!(raw is_unique_name(from))) && (!(raw is_text(from, raw BUS_NAME())))) { watch = relay watch_for(c, r.sender); }
+    int64:i = 0i64;
+    while (i < c.matches.count) decreases (c.matches.count - i) { if (!c.matches[i].used) { break; } i = i + 1i64; }
+    if (i >= c.matches.count) { i = c.matches.count; drop list_push(@c.matches, Match{ used: false, turn: 0i64, rule: raw match_rule("", "", "", ""), text: "", watch: -1i64 }); }
+    int64:id = raw number(c.matches[i].turn, i);
+    if ((raw same_rule(c, text, -1i64)) < 0i64) { relay tell_bus(c, "AddMatch", text, Asked.Rule, id); }
+    c.matches[i].used = true;
+    c.matches[i].rule = MatchRule{ sender: raw own(r.sender), path: raw own(r.path), path_namespace: raw own(r.path_namespace), interface: raw own(r.interface), member: raw own(r.member), arg0: raw own(r.arg0) };
+    c.matches[i].text = move(text);
+    c.matches[i].watch = watch;
+    c.matches_open = c.matches_open + 1i64;
+    pass MatchId{ id: id };
+};
+pub func:remove_match_rule = NIL(BusConnection->:c, MatchId:id) never fails {
+    int64:i = raw place_of(id.id);
+    if ((i < 0i64) || (i >= c.matches.count)) { pass NIL; }
+    if ((!c.matches[i].used) || (c.matches[i].turn != (raw turn_of(id.id)))) { pass NIL; }
+    if ((c.state != ConnState.Closed) && ((raw same_rule(c, c.matches[i].text, i)) < 0i64)) {
+        // If there is no room for it, the bus sends signals that nobody wants, and they are dropped here
+        Result<NIL>:told = tell_bus(c, "RemoveMatch", c.matches[i].text, Asked.Rule, -1i64);
+        if (told.is_error) { }
+    }
+    c.matches[i].used = false;
+    c.matches[i].turn = c.matches[i].turn + 1i64;
+    c.matches[i].rule = raw match_rule("", "", "", "");
+    c.matches[i].text = "";
+    c.matches[i].watch = -1i64;
+    c.matches_open = c.matches_open - 1i64;
+    pass NIL;
+};
+
+func:is_below = bool(fixed uint8[]:path, fixed uint8[]:top) never fails {
+    if (raw same_bytes(path, top)) { pass true; }
+    if (top.len == 1i64) { pass (path.len > 1i64); }
+    if ((path.len <= top.len) || (!(raw begins_with(path, top)))) { pass false; }
+    pass (path[top.len] == 47u8);
+};
+// Whether the rule at `i` wants the signal `m` of these bytes.
+func:rule_matches = bool(BusConnection->:c, int64:i, BusMessage:m) never fails {
+    fixed uint8[]:b = c.got[c.got_at...(c.got_at + c.held)];
+    fixed uint8[]:from = raw span_of(b, m.sender);
+    int64:w = c.matches[i].watch;
+    if (w >= 0i64) { if ((from.len == 0i64) || (!(raw is_name(c.watches[w].owner, from)))) { pass false; } }
+    else if (!(raw is_empty(c.matches[i].rule.sender))) { if (!(raw is_name(c.matches[i].rule.sender, from))) { pass false; } }
+    if ((!(raw is_empty(c.matches[i].rule.path))) && (!(raw is_name(c.matches[i].rule.path, raw span_of(b, m.path))))) { pass false; }
+    if ((!(raw is_empty(c.matches[i].rule.path_namespace))) && (!(raw is_below(raw span_of(b, m.path), string_bytes(c.matches[i].rule.path_namespace))))) { pass false; }
+    if ((!(raw is_empty(c.matches[i].rule.interface))) && (!(raw is_name(c.matches[i].rule.interface, raw span_of(b, m.interface))))) { pass false; }
+    if ((!(raw is_empty(c.matches[i].rule.member))) && (!(raw is_name(c.matches[i].rule.member, raw span_of(b, m.member))))) { pass false; }
+    if (!(raw is_empty(c.matches[i].rule.arg0))) {
+        if (m.signature.len < 1i64) { pass false; }
+        if (b[m.signature.at] != 115u8) { pass false; }
+        ValueReader:r = raw read_body(m);
+        if (!(raw is_name(c.matches[i].rule.arg0, raw span_of(b, raw get_text(b, @r))))) { pass false; }
+    }
+    pass true;
+};
+
+// --- Being called
+
+// Calls for this path, and with `subtree` for every path below it, come as events from now on. Without add_object_interface whoever takes them answers everything themselves, but for org.freedesktop.DBus.Peer.
+pub func:register_object_handler = ObjectRegId(BusConnection->:c, string:path, bool:subtree) {
+    if (!(raw validate_object_path(string_bytes(path)))) { fail EBusBadUse; }
+    int64:free = -1i64;
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < c.objects.count) decreases (c.objects.count - i) {
+        if (!c.objects[i].used) { free = i; } else { n = n + 1i64; if (raw is_name(c.objects[i].path, string_bytes(path))) { fail EBusBadUse; } }
+        i = i + 1i64;
+    }
+    if (n >= c.limits.max_objects) { fail EBusTooManyRules; }
+    if (free < 0i64) { free = c.objects.count; drop list_push(@c.objects, Object{ used: false, turn: 0i64, path: "", subtree: false, interfaces: 0i64 }); }
+    c.objects[free].used = true;
+    c.objects[free].path = raw own(path);
+    c.objects[free].subtree = subtree;
+    c.objects[free].interfaces = 0i64;
+    pass ObjectRegId{ id: raw number(c.objects[free].turn, free) };
+};
+func:object_place = int64(BusConnection->:c, ObjectRegId:id) never fails {
+    int64:o = raw place_of(id.id);
+    if ((o < 0i64) || (o >= c.objects.count)) { pass -1i64; }
+    pass (is (c.objects[o].used && (c.objects[o].turn == (raw turn_of(id.id)))) : o : -1i64);
+};
+// What the object can do, as introspect_xml_gen has it. From now on calls for something else are refused, and so are wrong arguments and properties that aren't there. The first interface has place 0.
+pub func:add_object_interface = NIL(BusConnection->:c, ObjectRegId:id, string:name, string:members) {
+    int64:o = raw object_place(c, id);
+    if ((o < 0i64) || (!(raw validate_interface_name(string_bytes(name))))) { fail EBusBadUse; }
+    drop list_push(@c.interfaces, Interface{ object: o, name: raw own(name), members: raw own(members) });
+    c.objects[o].interfaces = c.objects[o].interfaces + 1i64;
+    pass NIL;
+};
+pub func:unregister_object = NIL(BusConnection->:c, ObjectRegId:id) never fails {
+    int64:o = raw object_place(c, id);
+    if (o < 0i64) { pass NIL; }
+    c.objects[o].used = false;
+    c.objects[o].turn = c.objects[o].turn + 1i64;
+    c.objects[o].path = "";
+    int64:last = 0i64;
+    int64:i = 0i64;
+    while (i < c.interfaces.count) decreases (c.interfaces.count - i) {
+        if (c.interfaces[i].object == o) { c.interfaces[i].object = -1i64; c.interfaces[i].name = ""; c.interfaces[i].members = ""; }
+        if (c.interfaces[i].object >= 0i64) { last = i + 1i64; }
+        i = i + 1i64;
+    }
+    drop list_truncate(@c.interfaces, last);
+    pass NIL;
+};
+
+// The object that calls for this path go to: that whose path is the longest.
+func:object_for = int64(BusConnection->:c, fixed uint8[]:path) never fails {
+    int64:best = -1i64;
+    int64:length = -1i64;
+    int64:i = 0i64;
+    while (i < c.objects.count) decreases (c.objects.count - i) {
+        if (c.objects[i].used) {
+            fixed uint8[]:p = string_bytes(c.objects[i].path);
+            if ((raw same_bytes(p, path)) || (c.objects[i].subtree && (raw is_below(path, p)))) { if (p.len > length) { best = i; length = p.len; } }
+        }
+        i = i + 1i64;
+    }
+    pass best;
+};
+// The interface at `place` of an object, as a place in the list; -1 for none.
+func:interface_at = int64(BusConnection->:c, int64:o, int64:place) never fails {
+    int64:k = 0i64;
+    int64:i = 0i64;
+    while (i < c.interfaces.count) decreases (c.interfaces.count - i) { if (c.interfaces[i].object == o) { if (k == place) { pass i; } k = k + 1i64; } i = i + 1i64; }
+    pass -1i64;
+};
+// The place of an interface among those of the object by its name. Without a name it is the first that has this member.
+func:interface_named = int64(BusConnection->:c, int64:o, fixed uint8[]:name, uint8:kind, fixed uint8[]:member) never fails {
+    int64:k = 0i64;
+    while (k < c.objects[o].interfaces) decreases (c.objects[o].interfaces - k) {
+        int64:i = raw interface_at(c, o, k);
+        if (i < 0i64) { pass -1i64; }
+        if (name.len > 0i64) { if (raw is_name(c.interfaces[i].name, name)) { pass k; } }
+        else { MemberAt:m = raw find_member(c.interfaces[i].members, kind, member); if (m.there) { pass k; } }
+        k = k + 1i64;
+    }
+    pass -1i64;
+};
+
+// The names of what is right below this path, for whoever looks around.
+func:add_children = int64(BusConnection->:c, fixed uint8[]:path, List<uint8>->:xml) never fails {
+    int64:n = 0i64;
+    int64:from = is (path.len == 1i64) : 1i64 : path.len + 1i64;
+    int64:i = 0i64;
+    while (i < c.objects.count) decreases (c.objects.count - i) {
+        if (c.objects[i].used) {
+            fixed uint8[]:p = string_bytes(c.objects[i].path);
+            if ((p.len > from - 1i64) && (p.len > 1i64) && (!(raw same_bytes(p, path))) && (raw is_below(p, path))) {
+                fixed uint8[]:name = raw first_part(p, from);
+                // Another object may be below the same one
+                bool:said = false;
+                int64:k = 0i64;
+                while (k < i) decreases (i - k) {
+                    if (c.objects[k].used) {
+                        fixed uint8[]:q = string_bytes(c.objects[k].path);
+                        if ((q.len > from) && (!(raw same_bytes(q, path))) && (raw is_below(q, path))) { said = (said || (raw same_bytes(raw first_part(q, from), name))); }
+                    }
+                    k = k + 1i64;
+                }
+                if (!said) { drop xml_child(xml, name); n = n + 1i64; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass n;
+};
+func:first_part = fixed uint8[](fixed uint8[]:p, int64:from) never fails {
+    int64:i = from;
+    while (i < p.len) decreases (p.len - i) { if (i < 0i64) { pass p[0i64...0i64]; } if (p[i] == 47u8) { break; } i = i + 1i64; }
+    pass (raw span_of(p, Span{ at: from, len: i - from }));
+};
+func:object_xml = NIL(BusConnection->:c, int64:o, fixed uint8[]:path, List<uint8>->:xml) never fails {
+    drop begin_xml(xml);
+    drop xml_interface(xml, "org.freedesktop.DBus.Peer", raw peer_members());
+    drop xml_interface(xml, "org.freedesktop.DBus.Introspectable", raw introspectable_members());
+    drop xml_interface(xml, "org.freedesktop.DBus.Properties", raw properties_members());
+    int64:i = 0i64;
+    while (i < c.interfaces.count) decreases (c.interfaces.count - i) { if (c.interfaces[i].object == o) { drop xml_interface(xml, c.interfaces[i].name, c.interfaces[i].members); } i = i + 1i64; }
+    int64:n = raw add_children(c, path, xml);
+    drop end_xml(xml);
+    pass NIL;
+};
+
+// What the library answers itself.
+func:own_answer = NIL(BusConnection->:c, BusMessage:m, string:error_name, FrameEncoder->:body) never fails {
+    if ((m.flags & FLAG_NO_REPLY) != 0i64) { pass NIL; }
+    MessageHead:h = raw call_head("", "", "", "");
+    h.type = is (raw is_empty(error_name)) : MSG_RETURN : MSG_ERROR;
+    h.flags = FLAG_NO_REPLY;
+    h.error_name = raw own(error_name);
+    h.reply_serial = m.serial;
+    h.destination = raw own_bytes(raw span_of(c.got[c.got_at...(c.got_at + c.held)], m.sender));
+    Result<uint32>:r = queue_message(c, @h, body, false);
+    if (r.is_error) { }                         // whoever asks faster than they read gets no answer
+    pass NIL;
+};
+func:refuse = NIL(BusConnection->:c, BusMessage:m, string:name, string:text) never fails {
+    c.refused_calls = c.refused_calls + 1i64;
+    FrameEncoder:b = raw frame_encoder();
+    drop put_text(@b, text);
+    drop own_answer(c, m, string_concat("org.freedesktop.DBus.Error.", name), @b);
+    pass NIL;
+};
+fixed int64:MOST_INBOUND = 1024i64;
+// The number for the answer of a call, 0 when none is wanted.
+func:new_inbound = int64(BusConnection->:c, BusMessage:m, fixed uint8[]:sender) never fails {
+    if ((m.flags & FLAG_NO_REPLY) != 0i64) { pass 0i64; }
+    int64:i = 0i64;
+    while (i < c.inbound.count) decreases (c.inbound.count - i) { if (!c.inbound[i].used) { break; } i = i + 1i64; }
+    if (i >= c.inbound.count) { i = c.inbound.count; drop list_push(@c.inbound, Inbound{ used: false, turn: 0i64, serial: 0u32, sender: "" }); }
+    c.inbound[i].used = true;
+    c.inbound[i].serial = m.serial;
+    c.inbound[i].sender = raw own_bytes(sender);
+    c.inbound_open = c.inbound_open + 1i64;
+    pass (raw number(c.inbound[i].turn, i));
+};
+func:machine_id = string() never fails {
+    uint8[64]:b = [];
+    int64:n = raw read_start("/etc/machine-id\0", b[0i64...64i64]);
+    if (n < 32i64) { n = raw read_start("/var/lib/dbus/machine-id\0", b[0i64...64i64]); }
+    pass (is (n < 32i64) : "" : (raw own_bytes(b[0i64...32i64])));
+};
+
+// Somebody calls. Nothing, when the library has answered.
+func:take_call = BusEvent(BusConnection->:c, BusMessage:m) never fails {
+    fixed uint8[]:b = c.got[c.got_at...(c.got_at + c.held)];
+    fixed uint8[]:path = raw span_of(b, m.path);
+    fixed uint8[]:interface = raw span_of(b, m.interface);
+    fixed uint8[]:member = raw span_of(b, m.member);
+    fixed uint8[]:signature = raw span_of(b, m.signature);
+    FrameEncoder:out = raw frame_encoder();
+    if (raw is_text(interface, "org.freedesktop.DBus.Peer")) {
+        if ((!(raw is_text(member, "Ping"))) && (!(raw is_text(member, "GetMachineId")))) { drop refuse(c, m, "UnknownMethod", "org.freedesktop.DBus.Peer has no such method"); pass NO_EVENT; }
+        if (signature.len != 0i64) { drop refuse(c, m, "InvalidArgs", "it takes no arguments"); pass NO_EVENT; }
+        if (raw is_text(member, "GetMachineId")) {
+            string:id = raw machine_id();
+            if (raw is_empty(id)) { drop refuse(c, m, "Failed", "this machine has no number"); pass NO_EVENT; }
+            drop put_text(@out, id);
+        }
+        drop own_answer(c, m, "", @out);
+        pass NO_EVENT;
+    }
+    int64:o = raw object_for(c, path);
+    bool:looks = ((raw is_text(member, "Introspect")) && ((interface.len == 0i64) || (raw is_text(interface, "org.freedesktop.DBus.Introspectable"))));
+    if (o < 0i64) {
+        List<uint8>:xml = raw list_init::<uint8>(512i64);
+        drop begin_xml(@xml);
+        int64:n = is (looks) : (raw add_children(c, path, @xml)) : 0i64;
+        if (n == 0i64) { drop refuse(c, m, "UnknownObject", "there is no such object"); pass NO_EVENT; }
+        drop end_xml(@xml);
+        drop put_string(@out, xml[0i64...xml.count]);
+        drop own_answer(c, m, "", @out);
+        pass NO_EVENT;
+    }
+    BusEvent:e = NO_EVENT;
+    e.kind = BusEventKind.MethodCall;
+    e.id = raw number(c.objects[o].turn, o);
+    e.m = m;
+    e.value = raw read_body(m);
+    if (c.inbound_open >= MOST_INBOUND) { drop refuse(c, m, "LimitsExceeded", "too many calls wait for an answer"); pass NO_EVENT; }
+    if (c.objects[o].interfaces == 0i64) { e.call = InboundCallId{ id: raw new_inbound(c, m, raw span_of(b, m.sender)) }; pass e; }
+
+    // An object whose interfaces are known
+    if (looks) {
+        if (signature.len != 0i64) { drop refuse(c, m, "InvalidArgs", "it takes no arguments"); pass NO_EVENT; }
+        List<uint8>:xml = raw list_init::<uint8>(1024i64);
+        drop object_xml(c, o, path, @xml);
+        drop put_string(@out, xml[0i64...xml.count]);
+        drop own_answer(c, m, "", @out);
+        pass NO_EVENT;
+    }
+    if (raw is_text(interface, "org.freedesktop.DBus.Properties")) {
+        MemberAt:known = raw find_member(raw properties_members(), 109u8, member);
+        if (!known.there) { drop refuse(c, m, "UnknownMethod", "org.freedesktop.DBus.Properties has no such method"); pass NO_EVENT; }
+        if (!(raw list_has_signature(raw properties_members(), known.accepts, signature))) { drop refuse(c, m, "InvalidArgs", "other arguments than org.freedesktop.DBus.Properties has"); pass NO_EVENT; }
+        Span:asked = raw get_text(b, @e.value);
+        bool:all = raw is_text(member, "GetAll");
+        if (!all) { e.part = raw get_text(b, @e.value); }
+        e.place = raw interface_named(c, o, raw span_of(b, asked), 112u8, raw span_of(b, e.part));
+        if (e.place < 0i64) { drop refuse(c, m, is ((asked.len == 0i64) && (!all)) : "UnknownProperty" : "UnknownInterface", "the object has no such interface"); pass NO_EVENT; }
+        if (all) { e.kind = BusEventKind.PropertyGetAll; }
+        else {
+            int64:i = raw interface_at(c, o, e.place);
+            MemberAt:p = raw find_member(c.interfaces[i].members, 112u8, raw span_of(b, e.part));
+            if (!p.there) { drop refuse(c, m, "UnknownProperty", "the interface has no such property"); pass NO_EVENT; }
+            fixed uint8[]:members = string_bytes(c.interfaces[i].members);
+            fixed uint8[]:may = raw span_of(members, p.returns);
+            if (raw is_text(member, "Get")) {
+                if (raw is_text(may, "write")) { drop refuse(c, m, "AccessDenied", "the property can't be read"); pass NO_EVENT; }
+                e.kind = BusEventKind.PropertyGet;
+            }
+            else {
+                if (raw is_text(may, "read")) { drop refuse(c, m, "PropertyReadOnly", "the property can only be read"); pass NO_EVENT; }
+                ValueReader:v = e.value;
+                Span:type = raw get_signature(b, @v);
+                if (!(raw same_bytes(raw span_of(b, type), raw span_of(members, p.accepts)))) { drop refuse(c, m, "InvalidArgs", "the property is of another type"); pass NO_EVENT; }
+                e.kind = BusEventKind.PropertySet;
+            }
+        }
+    }
+    else {
+        e.place = raw interface_named(c, o, interface, 109u8, member);
+        if (e.place < 0i64) { drop refuse(c, m, is (interface.len == 0i64) : "UnknownMethod" : "UnknownInterface", "the object has no such interface"); pass NO_EVENT; }
+        int64:i = raw interface_at(c, o, e.place);
+        MemberAt:known = raw find_member(c.interfaces[i].members, 109u8, member);
+        if (!known.there) { drop refuse(c, m, "UnknownMethod", "the interface has no such method"); pass NO_EVENT; }
+        if (!(raw list_has_signature(c.interfaces[i].members, known.accepts, signature))) { drop refuse(c, m, "InvalidArgs", "the method takes other arguments"); pass NO_EVENT; }
+    }
+    e.call = InboundCallId{ id: raw new_inbound(c, m, raw span_of(b, m.sender)) };
+    pass e;
+};
+
+// --- What has happened
+
+// The message of the last event, which its places are parts of.
+pub func:conn_bytes = fixed uint8[](BusConnection->:c) never fails { pass c.got[c.got_at...(c.got_at + c.held)]; };
+// A part of it as a text of its own.
+pub func:conn_text = string(BusConnection->:c, Span:s) never fails { pass (raw own_bytes(raw span_of(c.got[c.got_at...(c.got_at + c.held)], s))); };
+// A descriptor that came with the message of the last event: its `h` is the number, from 0 on. Whoever takes it has to close it. Those that nobody takes are closed at the next event. -1 for none.
+pub func:conn_take_fd = int32(BusConnection->:c, uint32:h) never fails {
+    int64:i = h => int64;
+    if ((i >= c.m.fds) || (c.fds_at + i >= c.got_fds.count)) { pass -1i32; }
+    int32:file = c.got_fds[c.fds_at + i];
+    c.got_fds[c.fds_at + i] = -1i32;
+    pass file;
+};
+
+// The message of the last event isn't needed any more.
+func:let_go = NIL(BusConnection->:c) never fails {
+    if ((c.held == 0i64) || c.matching) { pass NIL; }
+    int64:i = 0i64;
+    while (i < c.m.fds) decreases (c.m.fds - i) { drop close_file(raw conn_take_fd(c, i =>! uint32)); i = i + 1i64; }
+    c.fds_at = c.fds_at + c.m.fds;
+    if (c.fds_at >= c.got_fds.count) { drop list_clear(@c.got_fds); c.fds_at = 0i64; }
+    c.got_at = c.got_at + c.held;
+    c.held = 0i64;
+    c.m = NO_BODY;
+    if (c.got_at == c.got_end) {
+        c.got_at = 0i64;
+        c.got_end = 0i64;
+        if (c.got.len > 1048576i64) { c.got = buffer_new(65536i64); }
+    }
+    pass NIL;
+};
+
+// Whether somebody who may answer this call says so. A signal or a call is no answer, whatever number it has.
+func:may_answer = bool(BusConnection->:c, int64:i, BusMessage:m) never fails {
+    fixed uint8[]:from = raw span_of(c.got[c.got_at...(c.got_at + c.held)], m.sender);
+    if (raw is_text(from, raw BUS_NAME())) { pass ((m.type == MSG_ERROR) || ((c.calls[i].watch < 0i64) && (raw is_name(c.calls[i].to, from)))); }
+    int64:w = c.calls[i].watch;
+    if (w < 0i64) { pass (raw is_name(c.calls[i].to, from)); }
+    if (from.len == 0i64) { pass false; }
+    pass ((raw is_name(c.watches[w].owner, from)) || (raw is_name(c.calls[i].was, from)));
+};
+// An answer. Nothing, when it is none, or one to the library.
+func:take_reply = BusEvent(BusConnection->:c, BusMessage:m) never fails {
+    int64:i = 0i64;
+    while (i < c.calls.count) decreases (c.calls.count - i) { if (c.calls[i].used && (!c.calls[i].expired) && (c.calls[i].serial == m.reply_serial)) { break; } i = i + 1i64; }
+    if (i >= c.calls.count) { c.refused_replies = c.refused_replies + 1i64; pass NO_EVENT; }
+    if (!(raw may_answer(c, i, m))) { c.refused_replies = c.refused_replies + 1i64; pass NO_EVENT; }
+    fixed uint8[]:b = c.got[c.got_at...(c.got_at + c.held)];
+    BusEvent:e = NO_EVENT;
+    e.m = m;
+    e.good = (m.type == MSG_RETURN);
+    e.value = raw read_body(m);
+    e.id = raw number(c.calls[i].turn, i);
+    int64:thing = c.calls[i].thing;
+    Asked:by = c.calls[i].by;
+    drop free_call(c, i);
+    bool:text = raw is_text(raw span_of(b, m.signature), "s");
+    pick (by) {
+        (Asked.User) { e.kind = BusEventKind.Reply; },
+        (Asked.Hello) {
+            ValueReader:r = e.value;
+            fixed uint8[]:name = raw span_of(b, is (text) : (raw get_text(b, @r)) : NO_SPAN);
+            if ((!e.good) || (!(raw is_unique_name(name)))) { drop give_up(c, is (e.good) : CloseReason.BadHandshake : CloseReason.Rejected); pass NO_EVENT; }
+            c.name = raw own_bytes(name);
+            c.state = ConnState.Open;
+            e.id = 0i64;
+            e.kind = BusEventKind.Connected;
+        },
+        (Asked.Owner) {
+            int64:w = raw watch_place(c, NameWatchId{ id: thing });
+            if (w < 0i64) { pass NO_EVENT; }
+            ValueReader:r = e.value;
+            fixed uint8[]:name = raw span_of(b, is (text && e.good) : (raw get_text(b, @r)) : NO_SPAN);
+            c.watches[w].owner = raw own_bytes(name);
+            c.watches[w].known = true;
+            if (c.watches[w].users == 0i64) { pass NO_EVENT; }
+            e.kind = BusEventKind.NameOwner;
+            e.id = thing;
+            e.good = (name.len > 0i64);
+        },
+        (Asked.Rule) {
+            if (e.good || (thing < 0i64)) { pass NO_EVENT; }
+            e.kind = BusEventKind.MatchRefused;
+            e.id = thing;
+        }
+    }
+    pass e;
+};
+
+// What the bus tells everybody whose name changes hands, and us of our own names. Nothing, but `good`, when it was meant for the library.
+func:take_news = BusEvent(BusConnection->:c, BusMessage:m) never fails {
+    fixed uint8[]:b = c.got[c.got_at...(c.got_at + c.held)];
+    if ((!(raw is_text(raw span_of(b, m.sender), raw BUS_NAME()))) || (!(raw is_text(raw span_of(b, m.interface), raw BUS_NAME())))) { pass NO_EVENT; }
+    fixed uint8[]:member = raw span_of(b, m.member);
+    fixed uint8[]:signature = raw span_of(b, m.signature);
+    BusEvent:heard = NO_EVENT;
+    heard.good = true;
+    BusEvent:e = NO_EVENT;
+    e.m = m;
+    e.value = raw read_body(m);
+    ValueReader:r = e.value;
+    if ((raw is_text(member, "NameOwnerChanged")) && (raw is_text(signature, "sss"))) {
+        fixed uint8[]:name = raw span_of(b, raw get_text(b, @r));
+        Span:before = raw get_text(b, @r);
+        fixed uint8[]:after = raw span_of(b, raw get_text(b, @r));
+        int64:w = raw find_watch(c, name);
+        if (w < 0i64) { pass NO_EVENT; }
+        // Who had it when a call was made may still answer that
+        int64:i = 0i64;
+        while (i < c.calls.count) decreases (c.calls.count - i) {
+            if (c.calls[i].used && (c.calls[i].watch == w)) { if (raw is_empty(c.calls[i].was)) { c.calls[i].was = raw own(c.watches[w].owner); } }
+            i = i + 1i64;
+        }
+        c.watches[w].owner = raw own_bytes(after);
+        c.watches[w].known = true;
+        if (c.watches[w].users == 0i64) { pass heard; }
+        e.kind = BusEventKind.NameOwner;
+        e.id = raw number(c.watches[w].turn, w);
+        e.good = (after.len > 0i64);
+        pass e;
+    }
+    bool:gained = raw is_text(member, "NameAcquired");
+    if ((gained || (raw is_text(member, "NameLost"))) && (raw is_text(signature, "s"))) {
+        e.part = raw get_text(b, @r);
+        if (raw is_name(c.name, raw span_of(b, e.part))) { pass heard; }
+        e.kind = is (gained) : BusEventKind.NameAcquired : BusEventKind.NameLost;
+        pass e;
+    }
+    pass NO_EVENT;
+};
+
+// The next thing that has happened, and Nothing when that was all. Then there may be more after conn_on_ready or conn_on_tick: one round doesn't take longer than max_msgs_per_ready messages.
+pub func:conn_next_event = BusEvent(BusConnection->:c) never fails {
+    while (true) unbounded {
+        if (c.calls_to_tell > 0i64) {
+            BusEvent:e = NO_EVENT;
+            int64:i = 0i64;
+            while (i < c.calls.count) decreases (c.calls.count - i) {
+                if (c.calls[i].used && (c.calls[i].by == Asked.User) && (c.calls[i].expired || (c.state == ConnState.Closed))) {
+                    e.kind = is (c.calls[i].expired) : BusEventKind.CallTimedOut : BusEventKind.CallLost;
+                    e.id = raw number(c.calls[i].turn, i);
+                    break;
+                }
+                i = i + 1i64;
+            }
+            c.calls_to_tell = c.calls_to_tell - 1i64;
+            if (i < c.calls.count) { drop free_call(c, i); pass e; }
+            continue;
+        }
+        if (c.state == ConnState.Closed) {
+            if (c.told) { pass NO_EVENT; }
+            c.told = true;
+            BusEvent:e = NO_EVENT;
+            e.kind = BusEventKind.Disconnected;
+            pass e;
+        }
+        // One signal may be for more than one
+        if (c.matching) {
+            while (c.match_at < c.matches.count) decreases (c.matches.count - c.match_at) {
+                int64:i = c.match_at;
+                c.match_at = i + 1i64;
+                if (c.matches[i].used) {
+                    if (raw rule_matches(c, i, c.m)) {
+                        BusEvent:e = NO_EVENT;
+                        e.kind = BusEventKind.Signal;
+                        e.id = raw number(c.matches[i].turn, i);
+                        e.m = c.m;
+                        e.value = raw read_body(c.m);
+                        pass e;
+                    }
+                }
+            }
+            c.matching = false;
+        }
+        drop let_go(c);
+        if (!(raw whole_message(c))) { if (c.ending) { drop give_up(c, CloseReason.Gone); continue; } pass NO_EVENT; }
+        if (c.left <= 0i64) { pass NO_EVENT; }
+        c.left = c.left - 1i64;
+        int64:n = raw message_bytes(c.got[c.got_at...c.got_end], c.limits.max_msg_bytes);
+        BusMessage:m = raw decode_message(c.got[c.got_at...(is (n < 0i64) : c.got_at : c.got_at + n)], c.got_fds.count - c.fds_at);
+        if (m.fault != WireFault.None) { c.fault = m.fault; drop give_up(c, CloseReason.BadMessage); continue; }
+        c.m = m;
+        c.held = n;
+        if ((m.type == MSG_RETURN) || (m.type == MSG_ERROR)) { BusEvent:e = raw take_reply(c, m); if (e.kind != BusEventKind.Nothing) { pass e; } }
+        else if (m.type == MSG_SIGNAL) {
+            BusEvent:e = raw take_news(c, m);
+            c.matching = true;
+            c.match_at = 0i64;
+            int64:i = 0i64;
+            bool:wanted = false;
+            while ((i < c.matches.count) && (!wanted)) decreases (c.matches.count - i) { if (c.matches[i].used) { wanted = raw rule_matches(c, i, m); } i = i + 1i64; }
+            if (!wanted) {
+                c.matching = false;
+                if ((e.kind == BusEventKind.Nothing) && (!e.good)) { c.unwanted_signals = c.unwanted_signals + 1i64; }
+            }
+            if (e.kind != BusEventKind.Nothing) { pass e; }
+        }
+        else if (m.type == MSG_CALL) { BusEvent:e = raw take_call(c, m); if (e.kind != BusEventKind.Nothing) { pass e; } }
+    }
+    pass NO_EVENT;
+};

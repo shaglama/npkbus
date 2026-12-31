@@ -8,6 +8,8 @@ Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no
 
 # `npkbus` Master Architecture & Parallel Implementation Blueprint
 
+> **As it was built.** `src/wire` and `src/transport` are there, and where this plan says something else about them, the code is right: values are read where they lie in the message (`src/wire/values.npk`) and not from an arena, a `h` that is sent is duplicated at once so that the caller may close their own, and the bus that the tests talk to is written in Python (`tests/player.py`), so that nothing of it can share a mistake with the library; next to it runs a real `dbus-daemon`.
+
 ## 1. Executive Mandate & Why `npkbus` Unlocks Native Linux Desktop Parity
 
 **`shaglama/npkbus`** (`NPKBus -- Bus in Nitpick`, initial commit `b0e6b5c83e2b25486e84cbc32333d05f9b0a09bd`, `Apache-2.0`) is Nitpick's **100% pure, zero-C, zero-libc, `epoll`-native D-Bus wire protocol client, peer, and object-server library**.

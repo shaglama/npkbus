@@ -1,10 +1,10 @@
 # npkbus
 
-A D-Bus library for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It will speak the D-Bus protocol itself, as a client and as a server of objects, and bring the desktop services that an application needs.
+A D-Bus library for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It speaks the D-Bus protocol itself, as a client and as a server of objects, and will bring the desktop services that an application needs.
 
-**Planned.** Nothing here can be used yet. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what comes before it.
+**In progress.** The wire format and connections are done: calls, answers, signals, names, descriptors, and objects that others can call. Accessibility, portals and the other desktop services come next. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows how far everything is.
 
-## What it will do
+## What it will do when it is done
 
 - The wire protocol, authentication and file descriptors over Unix sockets, with limits for every message.
 - Accessibility for screen readers through AT-SPI2.
@@ -19,10 +19,11 @@ A D-Bus library for the [npkgui](https://github.com/shaglama/npkgui) stack, in [
 |---|---|
 | [Blueprint](research/NPKBUS-MASTER-BLUEPRINT.md) | The design, the interfaces that others rely on, the work packages and their acceptance tests |
 | [Phase 0](roadmap/PHASE0-CHECKLIST.md) | Where to begin |
+| `src/wire` | Signatures, messages and their values: written, read and checked |
+| `src/transport` | Addresses, being let in, sockets, and [the connection](src/transport/bus_connection.npk) |
 | `src/seed` | Small programs that pin down the riskiest arithmetic of the plan |
 
-`scripts/verify_seed.sh` builds the seed with `npkc`, runs it at `-O0` and `-O2`, and has NIKOS check it where that is installed. It
-needs Linux on x86-64 and LLVM 20.1.8.
+`scripts/ci.sh` builds and checks everything. It needs Linux on x86-64, `npkc`, LLVM 20.1.8, Python 3.14, NIKOS for the proofs, and `dbus-daemon`: the tests start one of their own.
 
 ## License
 

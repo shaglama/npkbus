@@ -1,7 +1,7 @@
 # npkbus -- the manifest.
 #
 # The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
-# `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
+# `npkg` cannot build a library yet, so scripts/build.sh invokes npkc, llc, opt and ld.lld itself, with
 # `--extra-picky=no-wildx` on every compile.
 
 [project]
@@ -11,7 +11,7 @@ description = "Zero-C Linux epoll D-Bus v0.43, AT-SPI2 accessibility, XDG Portal
 authors     = ["Randy"]
 target      = "library"
 
-# `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
+# The Phase-0 seed: a library has no program of its own, and an entry must exist.
 [build]
 entry     = "src/seed/npkbus_seed.npk"
 output    = "build/npkbus_seed"
@@ -35,3 +35,18 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+[[test]]
+name  = "suites"
+stage = "program"
+path  = "tests"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

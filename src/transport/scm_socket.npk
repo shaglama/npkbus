@@ -1,0 +1,137 @@
+mod:scm_socket;
+
+// Unix sockets that never wait, and descriptors that go through them. This is the only file that calls the system. A descriptor that comes in is closed in any program that is started later, from the first
+// moment on; one that the kernel had no room for means that something is lost, and the caller gives up the connection.
+use "../contracts/types_errors.npk".*;
+
+fixed int64:SYS_CLOSE = 3i64;
+fixed int64:SYS_SOCKET = 41i64;
+fixed int64:SYS_CONNECT = 42i64;
+fixed int64:SYS_SENDMSG = 46i64;
+fixed int64:SYS_RECVMSG = 47i64;
+fixed int64:SYS_GETEUID = 107i64;
+fixed int64:UNIX = 1i64;
+fixed int64:STREAM = 526337i64;                 // SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
+fixed int64:NO_SIGNAL = 16384i64;               // MSG_NOSIGNAL: a peer that is gone is an error, and no signal
+fixed int64:CLOSE_ON_EXEC = 1073741824i64;      // MSG_CMSG_CLOEXEC
+fixed int64:CUT_OFF = 8i64;                     // MSG_CTRUNC
+fixed int32:SOCKET_LEVEL = 1i32;
+fixed int32:DESCRIPTORS = 1i32;                 // SCM_RIGHTS
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_OPENAT = 257i64;
+fixed int64:COPY_CLOSED_ON_EXEC = 1030i64;      // F_DUPFD_CLOEXEC
+pub fixed int64:MOST_FDS = 16i64;               // in one message
+
+// As the kernel has them, one behind the other in one piece of memory: 56 bytes, 16, and room for descriptors
+struct:MsgHdr = { int64:name; int64:name_bytes; wild int8->:parts; int64:part_count; wild int8->:control; int64:control_bytes; int64:flags; };
+struct:IoVec = { wild int8->:base; int64:bytes; };
+struct:CMsg = { int64:bytes; int32:level; int32:kind; int32[16]:files; };
+fixed int64:HEAD_BYTES = 152i64;                // 56 + 16 + 80
+
+pub func:close_file = NIL(int32:file) never fails { if (file >= 0i32) { Result<int64>:r = sys(SYS_CLOSE, file => int64); if (r.is_error) { } } pass NIL; };
+// Who this program is for the bus.
+pub func:user_number = int64() never fails { Result<int64>:r = sys(SYS_GETEUID); pass (r ?| 0i64); };
+
+// Another descriptor for the same thing, or -1.
+pub func:copy_file = int32(int32:file) never fails { Result<int64>:r = sys(SYS_FCNTL, file => int64, COPY_CLOSED_ON_EXEC, 3i64); pass ((r ?| -1i64) =>! int32); };
+// The first bytes of a small file, for what the system says of itself: how many. `path` has a 0 behind it.
+pub func:read_start = int64(string:path, uint8[]:into) never fails {
+    if (into.len < 1i64) { pass 0i64; }
+    Result<int64>:f = sys(SYS_OPENAT, -100i64, (string_bytes(path).ptr) =>! uint8->, 524288i64, 0i64);         // O_CLOEXEC
+    int64:file = f ?| -1i64;
+    if (file < 0i64) { pass 0i64; }
+    Result<int64>:r = sys(SYS_READ, file, into.ptr, into.len);
+    drop close_file(file =>! int32);
+    pass (r ?| 0i64);
+};
+
+// A path, or with `abstract` a name that has nothing to do with files.
+pub func:connect_bus_socket = int32(fixed uint8[]:path, bool:abstract) {
+    if ((path.len < 1i64) || (path.len > 107i64)) { fail EBusAddressTooLong; }
+    uint8[110]:a = [];
+    a[0i64] = 1u8;
+    int64:from = is (abstract) : 3i64 : 2i64;
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) { a[from + i] = path[i]; i = i + 1i64; }
+    Result<int64>:s = sys(SYS_SOCKET, UNIX, STREAM, 0i64);
+    int64:file = s ?| -1i64;
+    if (file < 0i64) { fail EBusNoBus; }
+    // Of a name in no directory the length says where it ends, and of a path the 0 behind it
+    Result<int64>:c = sys(SYS_CONNECT, file, a[0i64...110i64].ptr, is (abstract) : 3i64 + path.len : 110i64);
+    if (c.is_error) { drop close_file(file =>! int32); fail EBusNoBus; }
+    pass (file =>! int32);
+};
+
+// What has come of one call.
+#[derive(Copy)]
+pub enum:SocketState = { Moved; Later; Gone; Broken; };        // some bytes, none now, never again, or descriptors that are lost
+#[derive(Copy)]
+pub struct:SocketStep = { SocketState:state; int64:bytes; };
+
+// As many of these bytes as there is room for. The descriptors go with the first of them.
+pub func:sendmsg_with_fds = SocketStep(int32:socket, uint8[]:bytes, fixed int32[]:files) never fails {
+    if ((bytes.len < 1i64) || (files.len > MOST_FDS)) { pass SocketStep{ state: SocketState.Broken, bytes: 0i64 }; }
+    wild int8->:m = calloc(1i64, HEAD_BYTES);
+    defer { dalloc(m); }
+    wild MsgHdr->:h = m =>! wild MsgHdr->;
+    wild IoVec->:v = (#ptr_add<int8>(m, 56i64)) =>! wild IoVec->;
+    v.base = (bytes.ptr) =>! wild int8->;
+    v.bytes = bytes.len;
+    h.parts = #ptr_add<int8>(m, 56i64);
+    h.part_count = 1i64;
+    if (files.len > 0i64) {
+        wild CMsg->:c = (#ptr_add<int8>(m, 72i64)) =>! wild CMsg->;
+        c.bytes = 16i64 + (4i64 * files.len);
+        c.level = SOCKET_LEVEL;
+        c.kind = DESCRIPTORS;
+        int64:i = 0i64;
+        while ((i < files.len) && (i < 16i64)) decreases (files.len - i) { c.files[i] = files[i]; i = i + 1i64; }
+        h.control = #ptr_add<int8>(m, 72i64);
+        h.control_bytes = (16i64 + (4i64 * files.len) + 7i64) & ~7i64;
+    }
+    int64:tries = 100i64;
+    while (tries > 0i64) decreases tries {
+        Result<int64>:r = sys(SYS_SENDMSG, socket => int64, m, NO_SIGNAL);
+        if (!r.is_error) { pass SocketStep{ state: SocketState.Moved, bytes: r.value }; }
+        if (r.err == WouldBlock) { pass SocketStep{ state: SocketState.Later, bytes: 0i64 }; }
+        if (r.err != Interrupted) { pass SocketStep{ state: SocketState.Gone, bytes: 0i64 }; }
+        tries = tries - 1i64;
+    }
+    pass SocketStep{ state: SocketState.Later, bytes: 0i64 };
+};
+
+// What has come, up to `into.len` bytes. Descriptors are added to `files`, whose owner the caller is.
+pub func:recvmsg_with_fds = SocketStep(int32:socket, uint8[]:into, List<int32>->:files) never fails {
+    if (into.len < 1i64) { pass SocketStep{ state: SocketState.Broken, bytes: 0i64 }; }
+    wild int8->:m = calloc(1i64, HEAD_BYTES);
+    defer { dalloc(m); }
+    wild MsgHdr->:h = m =>! wild MsgHdr->;
+    wild IoVec->:v = (#ptr_add<int8>(m, 56i64)) =>! wild IoVec->;
+    v.base = (into.ptr) =>! wild int8->;
+    v.bytes = into.len;
+    int64:tries = 100i64;
+    while (tries > 0i64) decreases tries {
+        h.parts = #ptr_add<int8>(m, 56i64);
+        h.part_count = 1i64;
+        h.control = #ptr_add<int8>(m, 72i64);
+        h.control_bytes = 80i64;
+        Result<int64>:r = sys(SYS_RECVMSG, socket => int64, m, CLOSE_ON_EXEC);
+        if (r.is_error) {
+            if (r.err == WouldBlock) { pass SocketStep{ state: SocketState.Later, bytes: 0i64 }; }
+            if (r.err != Interrupted) { pass SocketStep{ state: SocketState.Gone, bytes: 0i64 }; }
+            tries = tries - 1i64;
+            continue;
+        }
+        // The kernel gives one row of descriptors for each call, and nothing else was asked for
+        wild CMsg->:c = (#ptr_add<int8>(m, 72i64)) =>! wild CMsg->;
+        if ((h.control_bytes >= 20i64) && (c.level == SOCKET_LEVEL) && (c.kind == DESCRIPTORS)) {
+            int64:n = (c.bytes - 16i64) >> 2i64;
+            int64:i = 0i64;
+            while ((i < n) && (i < 16i64)) decreases (16i64 - i) { drop list_push(files, c.files[i]); i = i + 1i64; }
+        }
+        if ((h.flags & CUT_OFF) != 0i64) { pass SocketStep{ state: SocketState.Broken, bytes: 0i64 }; }
+        pass SocketStep{ state: is (r.value == 0i64) : SocketState.Gone : SocketState.Moved, bytes: r.value };
+    }
+    pass SocketStep{ state: SocketState.Later, bytes: 0i64 };
+};

@@ -1,0 +1,92 @@
+mod:values;
+
+// Reading what is in the body of a message that decode_message has found to be good. One goes from value to value as the signature says; texts are parts of the message's bytes. Whoever reads a message
+// from somebody else looks at its signature first: reading something that isn't there gives zeros and empty texts.
+use "../contracts/types_errors.npk".*;
+use "./demarshaler.npk".*;
+use "./signature_align.npk".*;
+
+#[derive(Copy)]
+pub struct:ValueReader = { int64:at; int64:stop; bool:big; };
+pub func:read_body = ValueReader(BusMessage:m) pure never fails { pass ValueReader{ at: m.body_at, stop: m.body_at + m.body_bytes, big: m.big }; };
+
+func:take = uint64(fixed uint8[]:b, ValueReader->:r, int64:size) never fails {
+    int64:from = raw dbus_align_up(r.at, size);
+    if (from > r.stop - size) { r.at = r.stop; pass 0u64; }
+    r.at = from + size;
+    pass (raw number_at(b, from, size, r.big));
+};
+pub func:get_byte = uint8(fixed uint8[]:b, ValueReader->:r) never fails { pass ((raw take(b, r, 1i64)) =>! uint8); };
+pub func:get_bool = bool(fixed uint8[]:b, ValueReader->:r) never fails { pass ((raw take(b, r, 4i64)) != 0u64); };
+pub func:get_int16 = int64(fixed uint8[]:b, ValueReader->:r) never fails { int64:v = (raw take(b, r, 2i64)) =>! int64; pass (is (v >= 32768i64) : v - 65536i64 : v); };
+pub func:get_uint16 = int64(fixed uint8[]:b, ValueReader->:r) never fails { pass ((raw take(b, r, 2i64)) =>! int64); };
+pub func:get_int32 = int32(fixed uint8[]:b, ValueReader->:r) never fails { pass (((raw take(b, r, 4i64)) =>! uint32) =>! int32); };
+pub func:get_uint32 = uint32(fixed uint8[]:b, ValueReader->:r) never fails { pass ((raw take(b, r, 4i64)) =>! uint32); };        // of `h` it is the place among the message's descriptors
+pub func:get_int64 = int64(fixed uint8[]:b, ValueReader->:r) never fails { pass ((raw take(b, r, 8i64)) =>! int64); };
+pub func:get_uint64 = uint64(fixed uint8[]:b, ValueReader->:r) never fails { pass (raw take(b, r, 8i64)); };                    // of `d` the bits
+
+// A string or an object path.
+pub func:get_text = Span(fixed uint8[]:b, ValueReader->:r) never fails {
+    int64:n = (raw take(b, r, 4i64)) =>! int64;
+    if (n > r.stop - r.at - 1i64) { r.at = r.stop; pass NO_SPAN; }
+    Span:s = Span{ at: r.at, len: n };
+    r.at = r.at + n + 1i64;
+    pass s;
+};
+// A signature; of a variant the type of what comes next.
+pub func:get_signature = Span(fixed uint8[]:b, ValueReader->:r) never fails {
+    int64:n = (raw take(b, r, 1i64)) =>! int64;
+    if (n > r.stop - r.at - 1i64) { r.at = r.stop; pass NO_SPAN; }
+    Span:s = Span{ at: r.at, len: n };
+    r.at = r.at + n + 1i64;
+    pass s;
+};
+// Where an array ends, whose elements begin with this letter: as long as r.at is less than that, there is one more.
+pub func:enter_array = int64(fixed uint8[]:b, ValueReader->:r, uint8:element) never fails {
+    int64:n = (raw take(b, r, 4i64)) =>! int64;
+    int64:align = raw type_align(element);
+    r.at = raw dbus_align_up(r.at, is (align == 0i64) : 1i64 : align);
+    if ((r.at > r.stop) || (n > r.stop - r.at)) { r.at = r.stop; pass r.stop; }
+    pass (r.at + n);
+};
+pub func:enter_struct = NIL(ValueReader->:r) never fails { int64:at = raw dbus_align_up(r.at, 8i64); r.at = is (at > r.stop) : r.stop : at; pass NIL; };        // and a pair
+// Past all values of this signature.
+pub func:skip_values = NIL(fixed uint8[]:b, ValueReader->:r, Span:signature) never fails {
+    Walk:w = raw walk_values(b, signature, r.at, r.stop, r.big, NEVER_NS);
+    r.at = is (w.fault == WireFault.None) : w.at : r.stop;
+    pass NIL;
+};
+
+// A value in a dictionary of names, a{sv}.
+#[derive(Copy)]
+pub struct:Found = { bool:there; Span:type; ValueReader:value; };
+fixed Found:NOTHING = Found{ there: false, type: NO_SPAN, value: ValueReader{ at: 0i64, stop: 0i64, big: false } };
+
+// The value of this name in the a{sv} that begins at `r`. The reader stays before it.
+pub func:find_in_dict = Found(fixed uint8[]:b, ValueReader:r, string:name) never fails {
+    ValueReader:p = r;
+    int64:stop = raw enter_array(b, @p, 123u8);
+    while (p.at < stop) unbounded {
+        int64:before = p.at;
+        drop enter_struct(@p);
+        Span:key = raw get_text(b, @p);
+        Span:type = raw get_signature(b, @p);
+        if (raw is_text(raw span_of(b, key), name)) { pass Found{ there: true, type: type, value: p }; }
+        drop skip_values(b, @p, type);
+        if (p.at <= before) { pass NOTHING; }
+    }
+    pass NOTHING;
+};
+pub func:is_type = bool(fixed uint8[]:b, Found:f, string:type) never fails { pass (f.there && (raw is_text(raw span_of(b, f.type), type))); };
+pub func:dict_text = Span(fixed uint8[]:b, ValueReader:r, string:name) never fails {
+    Found:f = raw find_in_dict(b, r, name);
+    if ((!(raw is_type(b, f, "s"))) && (!(raw is_type(b, f, "o")))) { pass NO_SPAN; }
+    ValueReader:v = f.value;
+    pass (raw get_text(b, @v));
+};
+pub func:dict_bool = bool(fixed uint8[]:b, ValueReader:r, string:name, bool:other) never fails {
+    Found:f = raw find_in_dict(b, r, name);
+    if (!(raw is_type(b, f, "b"))) { pass other; }
+    ValueReader:v = f.value;
+    pass (raw get_bool(b, @v));
+};

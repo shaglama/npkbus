@@ -1,0 +1,85 @@
+mod:types_errors;
+
+// What every part of the library has to agree on: what can go wrong, limits, and numbers for things.
+
+// --- Errors
+
+pub error:EBusWire;                     // bytes that are no message, or a body that isn't what its signature says. conn_fault says which rule was broken
+pub error:EBusBadUse;                   // the caller has asked for something that makes no sense: a name that isn't one, a body with a mistake
+pub error:EBusAddress;                  // no address in the list can be used
+pub error:EBusAddressTooLong;           // a path of more than 107 bytes
+pub error:EBusNoBus;                    // nobody listens there
+pub error:EBusAuthRejected;             // the bus doesn't believe who this is, or is another one than the address says
+pub error:EBusAuthProtocol;             // it said something else than a bus says, or took too long
+pub error:EBusTooManyPending;           // BusLimits.max_pending_calls
+pub error:EBusTooManyRules;             // BusLimits.max_match_rules, or names that are watched
+pub error:EBusSendQueueFull;            // BusLimits.max_send_queue_bytes, max_send_queue_msgs. Nothing was sent
+pub error:EBusDisconnected;             // the connection is gone
+pub error:EBusPeerGone;                 // whoever was to answer has left the bus
+pub error:EBusPortalUnavailable;        // there is no desktop portal
+pub error:EBusLogindNoSession;          // this process belongs to no session
+
+// --- Limits
+
+#[derive(Copy)]
+pub struct:BusLimits = {
+    int64:max_msg_bytes;                // of a whole message, both ways. The protocol allows 128 MiB
+    int64:max_fds;                      // that come with one message
+    int64:max_pending_calls;
+    int64:max_send_queue_bytes;
+    int64:max_send_queue_msgs;
+    int64:max_match_rules;              // of one connection; the system bus allows 512
+    int64:max_watches;
+    int64:max_objects;                  // that are registered
+    int64:max_msgs_per_ready;           // that conn_on_ready takes in at once
+    int64:max_text_bytes;               // of one node for a screen reader
+    int64:handshake_ns;                 // until the bus has let us in
+    int64:call_ns;                      // until a call without a deadline of its own is given up
+};
+pub fixed BusLimits:DEFAULT_BUS_LIMITS = BusLimits{ max_msg_bytes: 16777216i64, max_fds: 16i64, max_pending_calls: 256i64, max_send_queue_bytes: 4194304i64, max_send_queue_msgs: 4096i64, max_match_rules: 256i64,
+                                                    max_watches: 32i64, max_objects: 64i64, max_msgs_per_ready: 64i64, max_text_bytes: 262144i64, handshake_ns: 5000000000i64, call_ns: 25000000000i64 };
+pub fixed int64:SPEC_MOST_MSG = 134217728i64;           // 128 MiB
+pub fixed int64:SPEC_MOST_ARRAY = 67108864i64;          // 64 MiB
+pub fixed int64:NEVER_NS = 9223372036854775807i64;      // a deadline that doesn't come
+
+// --- Messages
+
+pub fixed int64:MSG_CALL = 1i64;
+pub fixed int64:MSG_RETURN = 2i64;
+pub fixed int64:MSG_ERROR = 3i64;
+pub fixed int64:MSG_SIGNAL = 4i64;
+
+pub fixed int64:FLAG_NO_REPLY = 1i64;           // whoever is called doesn't answer
+pub fixed int64:FLAG_NO_AUTO_START = 2i64;      // the bus doesn't start a service for this
+pub fixed int64:FLAG_INTERACTIVE = 4i64;        // somebody may be asked for a password
+
+// A part of a message, or of any other bytes.
+#[derive(Copy)]
+pub struct:Span = { int64:at; int64:len; };
+pub fixed Span:NO_SPAN = Span{ at: 0i64, len: 0i64 };
+
+pub func:span_of = fixed uint8[](fixed uint8[]:b, Span:s) never fails {
+    if ((s.at < 0i64) || (s.len < 0i64) || (s.at > b.len) || (s.len > b.len - s.at)) { pass b[0i64...0i64]; }
+    pass b[s.at...(s.at + s.len)];
+};
+pub func:same_bytes = bool(fixed uint8[]:a, fixed uint8[]:b) never fails {
+    if (a.len != b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) { if (a[i] != b[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+pub func:is_text = bool(fixed uint8[]:a, string:b) never fails { pass (raw same_bytes(a, string_bytes(b))); };
+pub func:begins_with = bool(fixed uint8[]:a, fixed uint8[]:b) never fails { pass (is (a.len < b.len) : false : (raw same_bytes(a[0i64...b.len], b))); };
+
+// --- Numbers for things of a connection. 0 is none
+
+#[derive(Copy)]
+pub struct:CallId = { int64:id; };              // a call that has been sent
+#[derive(Copy)]
+pub struct:InboundCallId = { int64:id; };       // one that has come, and wants an answer
+#[derive(Copy)]
+pub struct:MatchId = { int64:id; };             // somebody who listens to signals
+#[derive(Copy)]
+pub struct:NameWatchId = { int64:id; };
+#[derive(Copy)]
+pub struct:ObjectRegId = { int64:id; };

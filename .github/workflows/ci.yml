@@ -1,0 +1,60 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in two parts.
+# Tools come from .github/ci/pins.env and are checked by sha256, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKBUS_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/2", "2/2"]
+    defaults:
+      run:
+        working-directory: npkbus
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkbus
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkbus-tools
+          key: npkbus-tools-ubuntu-24.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkbus/.github/ci/**') }}
+
+      - name: Set up pinned tools
+        run: bash .github/ci/setup-tools.sh "$HOME/npkbus-tools"
+
+      # The tests start a bus of their own, and let other programs look at what the library serves
+      - name: Set up dbus-daemon and gdbus
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon dbus-bin libglib2.0-bin
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkbus-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

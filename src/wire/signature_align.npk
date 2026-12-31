@@ -1,0 +1,172 @@
+mod:signature_align;
+
+// The types of D-Bus and the names it has: which bytes are a signature, a path, a name, and where a value may begin. Everything here reads bytes from others, and none of it calls itself.
+use "../contracts/types_errors.npk".*;
+
+pub fixed int64:MOST_NESTED = 32i64;            // arrays in arrays, and structs in structs
+pub fixed int64:MOST_SIGNATURE = 255i64;
+
+pub func:dbus_align_up = int64(int64:at, int64:align) pure never fails { pass ((at + align - 1i64) & (0i64 - align)); };        // `align`: 1, 2, 4 or 8
+
+// Where the first element of an array is whose length is written at `at` or behind it. That is so for an array without any elements, too.
+pub func:dbus_array_elements_offset = int64(int64:at, int64:element_align) pure never fails { pass (raw dbus_align_up((raw dbus_align_up(at, 4i64)) + 4i64, element_align)); };
+
+// What a value of this type begins at a multiple of, or 0 for what is no type.
+pub func:type_align = int64(uint8:code) pure never fails {
+    pick (code) {
+        (121u8, 103u8, 118u8) { pass 1i64; },                                           // y g v
+        (110u8, 113u8) { pass 2i64; },                                                  // n q
+        (98u8, 105u8, 117u8, 104u8, 115u8, 111u8, 97u8) { pass 4i64; },                 // b i u h s o a
+        (120u8, 116u8, 100u8, 40u8, 123u8) { pass 8i64; },                              // x t d ( {
+        (*) { pass 0i64; }
+    }
+};
+pub func:is_basic_type = bool(uint8:code) pure never fails {
+    pick (code) {
+        (121u8, 98u8, 110u8, 113u8, 105u8, 117u8, 120u8, 116u8, 100u8, 115u8, 111u8, 103u8, 104u8) { pass true; },
+        (*) { pass false; }
+    }
+};
+// How many bytes a number of this type has, or 0 for everything else.
+pub func:type_size = int64(uint8:code) pure never fails {
+    pick (code) {
+        (121u8) { pass 1i64; },
+        (110u8, 113u8) { pass 2i64; },
+        (98u8, 105u8, 117u8, 104u8) { pass 4i64; },
+        (120u8, 116u8, 100u8) { pass 8i64; },
+        (*) { pass 0i64; }
+    }
+};
+
+// Where the one complete type ends that begins at `from`, or -1 when there is none.
+pub func:type_end = int64(fixed uint8[]:s, int64:from) never fails {
+    if ((from < 0i64) || (s.len > MOST_SIGNATURE)) { pass -1i64; }
+    // For every bracket that is open: '(' or '{', how many types have been in it, and how many arrays wait for one
+    uint8[33]:open = [];
+    int64[33]:inside = [];
+    int64[33]:arrays = [];
+    int64:depth = 0i64;                         // brackets
+    int64:waiting = 0i64;                       // arrays since the last bracket
+    int64:in_arrays = 0i64;                     // all that are open
+    int64:i = from;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:c = s[i];
+        i = i + 1i64;
+        bool:whole = false;                     // a type ends here
+        if (c == 97u8) {                        // a
+            waiting = waiting + 1i64;
+            in_arrays = in_arrays + 1i64;
+            if (in_arrays > MOST_NESTED) { pass -1i64; }
+        }
+        else if ((c == 40u8) || (c == 123u8)) {
+            // A pair of key and value is only an element of an array
+            if ((depth >= MOST_NESTED) || ((c == 123u8) && (waiting == 0i64))) { pass -1i64; }
+            arrays[depth] = waiting;
+            depth = depth + 1i64;
+            open[depth] = c;
+            inside[depth] = 0i64;
+            waiting = 0i64;
+        }
+        else if ((c == 41u8) || (c == 125u8)) {
+            if ((depth < 1i64) || (depth > MOST_NESTED) || (waiting != 0i64)) { pass -1i64; }
+            bool:pair = (open[depth] == 123u8);
+            if ((pair != (c == 125u8)) || (pair && (inside[depth] != 2i64)) || (inside[depth] < 1i64)) { pass -1i64; }
+            depth = depth - 1i64;
+            waiting = arrays[depth];
+            whole = true;
+        }
+        else if ((raw is_basic_type(c)) || (c == 118u8)) { whole = true; }
+        else { pass -1i64; }
+        if (whole) {
+            in_arrays = in_arrays - waiting;
+            waiting = 0i64;
+            if (depth == 0i64) { pass i; }
+            // The key of a pair is one of the simple types, and there is no third one
+            if (depth <= MOST_NESTED) {
+                if ((open[depth] == 123u8) && (((inside[depth] == 0i64) && (!(raw is_basic_type(c)))) || (inside[depth] > 1i64))) { pass -1i64; }
+                inside[depth] = inside[depth] + 1i64;
+            }
+        }
+    }
+    pass -1i64;
+};
+
+// Any number of complete types, also none.
+pub func:validate_signature = bool(fixed uint8[]:s) never fails {
+    if (s.len > MOST_SIGNATURE) { pass false; }
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        int64:next = raw type_end(s, i);
+        if (next <= i) { pass false; }
+        i = next;
+    }
+    pass true;
+};
+pub func:is_one_type = bool(fixed uint8[]:s) never fails { pass ((s.len > 0i64) && ((raw type_end(s, 0i64)) == s.len)); };
+
+// --- Names
+
+func:is_letter = bool(uint8:c) pure never fails { pass (((c >= 65u8) && (c <= 90u8)) || ((c >= 97u8) && (c <= 122u8)) || (c == 95u8)); };
+func:is_digit = bool(uint8:c) pure never fails { pass ((c >= 48u8) && (c <= 57u8)); };
+
+// "/", or parts of letters, digits and _, each behind a /.
+pub func:validate_object_path = bool(fixed uint8[]:p) never fails {
+    if (p.len < 1i64) { pass false; }
+    if (p[0i64] != 47u8) { pass false; }
+    if (p.len == 1i64) { pass true; }
+    bool:just = true;                           // behind a /
+    int64:i = 1i64;
+    while (i < p.len) decreases (p.len - i) {
+        uint8:c = p[i];
+        if (c == 47u8) { if (just) { pass false; } just = true; }
+        else if ((raw is_letter(c)) || (raw is_digit(c))) { just = false; }
+        else { pass false; }
+        i = i + 1i64;
+    }
+    pass (!just);
+};
+
+// Parts with a . between them. `digits`: a part may begin with one. `dash`: it may have a -.
+func:is_dotted = bool(fixed uint8[]:n, int64:from, bool:digits, bool:dash, int64:least) never fails {
+    if ((from < 0i64) || (n.len > 255i64) || (n.len <= from)) { pass false; }
+    int64:parts = 1i64;
+    bool:first = true;
+    int64:i = from;
+    while (i < n.len) decreases (n.len - i) {
+        uint8:c = n[i];
+        if (c == 46u8) { if (first) { pass false; } parts = parts + 1i64; first = true; }
+        else if ((raw is_letter(c)) || (dash && (c == 45u8)) || ((raw is_digit(c)) && (digits || (!first)))) { first = false; }
+        else { pass false; }
+        i = i + 1i64;
+    }
+    pass ((!first) && (parts >= least));
+};
+pub func:validate_interface_name = bool(fixed uint8[]:n) never fails { pass (raw is_dotted(n, 0i64, false, false, 2i64)); };         // of errors, too
+pub func:validate_member_name = bool(fixed uint8[]:n) never fails {
+    int64:i = 0i64;
+    while (i < n.len) decreases (n.len - i) { if (n[i] == 46u8) { pass false; } i = i + 1i64; }
+    pass (raw is_dotted(n, 0i64, false, false, 1i64));
+};
+pub func:is_unique_name = bool(fixed uint8[]:n) never fails { if (n.len < 2i64) { pass false; } pass (is (n[0i64] == 58u8) : (raw is_dotted(n, 1i64, true, true, 2i64)) : false); };
+pub func:validate_bus_name = bool(fixed uint8[]:n) never fails { pass ((raw is_unique_name(n)) || (raw is_dotted(n, 0i64, false, true, 2i64))); };
+
+// UTF-8 as Unicode has it, without a 0 in it.
+pub func:validate_utf8 = bool(fixed uint8[]:t) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        uint8:c = t[i];
+        if (c < 128u8) { if (c == 0u8) { pass false; } i = i + 1i64; continue; }
+        int64:more = is (c >= 240u8) : 3i64 : (is (c >= 224u8) : 2i64 : 1i64);
+        if ((c < 194u8) || (c > 244u8) || (more >= t.len - i)) { pass false; }
+        fixed uint8[]:rest = t[(i + 1i64)...(i + 1i64 + more)];
+        // The second byte says whether it is one that could be shorter, a half of a pair, or beyond the last one
+        uint8:d = rest[0i64];
+        uint8:least = is (c == 224u8) : 160u8 : (is (c == 240u8) : 144u8 : 128u8);
+        uint8:most = is (c == 237u8) : 159u8 : (is (c == 244u8) : 143u8 : 191u8);
+        if ((d < least) || (d > most)) { pass false; }
+        int64:k = 1i64;
+        while (k < rest.len) decreases (rest.len - k) { if ((rest[k] < 128u8) || (rest[k] > 191u8)) { pass false; } k = k + 1i64; }
+        i = i + 1i64 + more;
+    }
+    pass true;
+};

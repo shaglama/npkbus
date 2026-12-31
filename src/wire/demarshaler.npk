@@ -1,0 +1,283 @@
+mod:demarshaler;
+
+// Reads messages. decode_message looks at every byte of one, body and all, before anybody works with it: what comes out of it is well formed, and reading values from its body afterwards can't fail. Bytes
+// come from other programs, in either order. Nothing here calls itself, however deep values are in each other.
+use "../contracts/types_errors.npk".*;
+use "./signature_align.npk".*;
+
+#[derive(Copy)]
+pub enum:WireFault = {
+    None;
+    BadHead;            // of a message: its first 16 bytes, or a field that is missing, twice there, or of another type
+    BadName;            // of a path, an interface, a member, an error or somebody on the bus
+    BadPadding;         // a byte between values that isn't 0
+    BadBool;            // neither 0 nor 1
+    BadText;            // no UTF-8, with a 0 in it, or without one behind it
+    BadPath;
+    BadSignature;
+    BadArray;           // its length and its elements don't fit
+    BadFd;              // a descriptor that didn't come along
+    TooDeep;            // more than 64 values in each other
+    TooLong;
+    Short;              // the message ends in the middle of something
+    Rest;               // or has more than its signature says
+};
+
+#[derive(Copy)]
+pub struct:BusMessage = {
+    WireFault:fault;
+    int64:type; int64:flags;
+    uint32:serial; uint32:reply_serial;
+    Span:path; Span:interface; Span:member; Span:error_name; Span:destination; Span:sender; Span:signature;         // parts of the bytes that were given
+    int64:fds;                  // how many descriptors belong to it
+    int64:body_at; int64:body_bytes;
+    int64:bytes;                // all of it
+    bool:big;                   // highest byte first
+};
+fixed BusMessage:NO_MESSAGE = BusMessage{ fault: WireFault.BadHead, type: 0i64, flags: 0i64, serial: 0u32, reply_serial: 0u32, path: NO_SPAN, interface: NO_SPAN, member: NO_SPAN, error_name: NO_SPAN,
+                                          destination: NO_SPAN, sender: NO_SPAN, signature: NO_SPAN, fds: 0i64, body_at: 0i64, body_bytes: 0i64, bytes: 0i64, big: false };
+
+// --- Numbers
+
+// `size` bytes from `at` on, which have to be there.
+pub func:number_at = uint64(fixed uint8[]:b, int64:at, int64:size, bool:big) never fails {
+    if ((at < 0i64) || (size < 1i64) || (size > 8i64) || (at > b.len - size)) { pass 0u64; }
+    fixed uint8[]:s = b[at...(at + size)];
+    uint64:v = 0u64;
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) {
+        v = (v << 8u64) | (s[is (big) : i : size - 1i64 - i] => uint64);
+        i = i + 1i64;
+    }
+    pass v;
+};
+func:is_blank = bool(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:i = from;
+    while ((i < to) && (i < b.len)) decreases (to - i) { if (i < 0i64) { pass false; } if (b[i] != 0u8) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+// --- Values
+
+// Where a walk along values has ended.
+#[derive(Copy)]
+pub struct:Walk = { WireFault:fault; int64:at; };
+
+// A value that others are in: its signature is b[from...to], of which `next` comes next, and it ends before `stop`.
+#[derive(Copy)]
+struct:Within = { uint8:kind; int64:from; int64:next; int64:to; int64:stop; };           // `kind`: a, (, v, or 0 for the body
+
+// Goes along the values that a signature names, from b[at] to before b[stop], and looks at every byte of them. The signature is a part of b, too, and has been found to be one.
+pub func:walk_values = Walk(fixed uint8[]:b, Span:signature, int64:start, int64:stop, bool:big, int64:fds) never fails {
+    if ((start < 0i64) || (stop > b.len) || (stop < start) || (signature.at < 0i64) || (signature.len < 0i64) || (signature.at > b.len - signature.len)) { pass Walk{ fault: WireFault.Short, at: 0i64 }; }
+    Within[66]:open = [];
+    int64:depth = 1i64;
+    open[1i64] = Within{ kind: 0u8, from: signature.at, next: signature.at, to: signature.at + signature.len, stop: stop };
+    int64:at = start;
+    while (depth > 0i64) unbounded {
+        Within:w = open[depth];
+        if (w.kind == 97u8) {
+            if (at > w.stop) { pass Walk{ fault: WireFault.BadArray, at: at }; }
+            if (at == w.stop) {
+                if (w.next < w.to) { if (w.next != w.from) { pass Walk{ fault: WireFault.BadArray, at: at }; } }
+                depth = depth - 1i64;
+                continue;
+            }
+            if (w.next >= w.to) { w.next = w.from; }
+        }
+        else if (w.next >= w.to) { depth = depth - 1i64; continue; }
+        if ((w.next < 0i64) || (w.next >= b.len) || (w.to > b.len)) { pass Walk{ fault: WireFault.BadSignature, at: at }; }
+        uint8:c = b[w.next];
+        int64:align = raw type_align(c);
+        if (align == 0i64) { pass Walk{ fault: WireFault.BadSignature, at: at }; }
+        int64:from = raw dbus_align_up(at, align);
+        if (from > w.stop) { pass Walk{ fault: is (w.kind == 97u8) : WireFault.BadArray : WireFault.Short, at: at }; }
+        if (!(raw is_blank(b, at, from))) { pass Walk{ fault: WireFault.BadPadding, at: at }; }
+        at = from;
+        WireFault:short = is (w.kind == 97u8) : WireFault.BadArray : WireFault.Short;
+        int64:size = raw type_size(c);
+        if (size > 0i64) {
+            if (size > w.stop - at) { pass Walk{ fault: short, at: at }; }
+            if (c == 98u8) { if ((raw number_at(b, at, 4i64, big)) > 1u64) { pass Walk{ fault: WireFault.BadBool, at: at }; } }
+            if (c == 104u8) { if ((raw number_at(b, at, 4i64, big)) >= (fds =>! uint64)) { pass Walk{ fault: WireFault.BadFd, at: at }; } }
+            at = at + size;
+            w.next = w.next + 1i64;
+            open[depth] = w;
+            continue;
+        }
+        pick (c) {
+            (115u8, 111u8) {                        // s, o
+                if (w.stop - at < 5i64) { pass Walk{ fault: short, at: at }; }
+                int64:n = (raw number_at(b, at, 4i64, big)) =>! int64;
+                if (n > w.stop - at - 5i64) { pass Walk{ fault: short, at: at }; }
+                fixed uint8[]:t = b[(at + 4i64)...(at + 5i64 + n)];
+                if (t[n] != 0u8) { pass Walk{ fault: WireFault.BadText, at: at }; }
+                if (c == 115u8) { if (!(raw validate_utf8(t[0i64...n]))) { pass Walk{ fault: WireFault.BadText, at: at }; } }
+                else if (!(raw validate_object_path(t[0i64...n]))) { pass Walk{ fault: WireFault.BadPath, at: at }; }
+                at = at + 5i64 + n;
+                w.next = w.next + 1i64;
+                open[depth] = w;
+            },
+            (103u8, 118u8) {                        // g, v
+                if (w.stop - at < 2i64) { pass Walk{ fault: short, at: at }; }
+                int64:n = b[at] => int64;
+                if (n > w.stop - at - 2i64) { pass Walk{ fault: short, at: at }; }
+                fixed uint8[]:t = b[(at + 1i64)...(at + 2i64 + n)];
+                bool:good = is (c == 103u8) : (raw validate_signature(t[0i64...n])) : (raw is_one_type(t[0i64...n]));
+                if ((t[n] != 0u8) || (!good)) { pass Walk{ fault: WireFault.BadSignature, at: at }; }
+                int64:type_at = at + 1i64;
+                at = at + 2i64 + n;
+                w.next = w.next + 1i64;
+                open[depth] = w;
+                if (c == 118u8) {
+                    if (depth >= 65i64) { pass Walk{ fault: WireFault.TooDeep, at: at }; }
+                    depth = depth + 1i64;
+                    open[depth] = Within{ kind: 118u8, from: type_at, next: type_at, to: type_at + n, stop: w.stop };
+                }
+            },
+            (97u8) {                                // a
+                int64:end_of_type = raw type_end(b[w.next...w.to], 0i64);
+                if ((end_of_type < 2i64) || (w.stop - at < 4i64)) { pass Walk{ fault: is (end_of_type < 2i64) : WireFault.BadSignature : short, at: at }; }
+                int64:n = (raw number_at(b, at, 4i64, big)) =>! int64;
+                int64:element = w.next + 1i64;
+                int64:first = raw dbus_align_up(at + 4i64, raw type_align(b[element]));
+                if (n > SPEC_MOST_ARRAY) { pass Walk{ fault: WireFault.TooLong, at: at }; }
+                if ((first > w.stop) || (n > w.stop - first)) { pass Walk{ fault: short, at: at }; }
+                if (!(raw is_blank(b, at + 4i64, first))) { pass Walk{ fault: WireFault.BadPadding, at: at }; }
+                if (depth >= 65i64) { pass Walk{ fault: WireFault.TooDeep, at: at }; }
+                int64:all = w.next;
+                w.next = all + end_of_type;
+                open[depth] = w;
+                depth = depth + 1i64;
+                open[depth] = Within{ kind: 97u8, from: element, next: element, to: all + end_of_type, stop: first + n };
+                at = first;
+                // Of the letters for bytes one doesn't have to look at each
+                if ((end_of_type == 2i64) && (b[element] == 121u8)) { at = first + n; }
+            },
+            (40u8, 123u8) {                         // ( {
+                // What is in it goes on in the same signature, up to its bracket. As the element of an array a pair stands alone
+                int64:nested = 1i64;
+                int64:i = w.next + 1i64;
+                while ((i < w.to) && (nested > 0i64)) decreases (w.to - i) {
+                    uint8:k = b[i];
+                    if ((k == 40u8) || (k == 123u8)) { nested = nested + 1i64; }
+                    else if ((k == 41u8) || (k == 125u8)) { nested = nested - 1i64; }
+                    i = i + 1i64;
+                }
+                if (nested != 0i64) { pass Walk{ fault: WireFault.BadSignature, at: at }; }
+                if (depth >= 65i64) { pass Walk{ fault: WireFault.TooDeep, at: at }; }
+                int64:inner = w.next + 1i64;
+                w.next = i;
+                open[depth] = w;
+                depth = depth + 1i64;
+                open[depth] = Within{ kind: 40u8, from: inner, next: inner, to: i - 1i64, stop: w.stop };
+            },
+            (*) { pass Walk{ fault: WireFault.BadSignature, at: at }; }
+        }
+    }
+    pass Walk{ fault: WireFault.None, at: at };
+};
+
+// --- Messages
+
+// How long the message is that begins here, from its first 16 bytes; -1 when that is no message, and 0 when they aren't all there yet.
+pub func:message_bytes = int64(fixed uint8[]:b, int64:most) never fails {
+    if (b.len < 16i64) { pass 0i64; }
+    bool:big = (b[0i64] == 66u8);
+    if (((b[0i64] != 108u8) && (!big)) || (b[1i64] == 0u8) || (b[3i64] != 1u8)) { pass -1i64; }
+    int64:body = (raw number_at(b, 4i64, 4i64, big)) =>! int64;
+    int64:fields = (raw number_at(b, 12i64, 4i64, big)) =>! int64;
+    if (((raw number_at(b, 8i64, 4i64, big)) == 0u64) || (fields > SPEC_MOST_ARRAY) || (body > SPEC_MOST_MSG)) { pass -1i64; }
+    int64:all = (raw dbus_align_up(16i64 + fields, 8i64)) + body;
+    pass (is ((all > most) || (all > SPEC_MOST_MSG)) : -1i64 : all);
+};
+
+func:bad = BusMessage(WireFault:f) never fails { BusMessage:m = NO_MESSAGE; m.fault = f; pass m; };
+
+// The type that the value of a field of the head has, or 0 for one that nobody knows.
+func:field_type = uint8(int64:code) pure never fails {
+    pick (code) { (1i64) { pass 111u8; }, (2i64, 3i64, 4i64, 6i64, 7i64) { pass 115u8; }, (5i64, 9i64) { pass 117u8; }, (8i64) { pass 103u8; }, (*) { pass 0u8; } }
+};
+
+// One whole message: b[0] is its first byte, and b its message_bytes. `most_fds`: how many descriptors there can be with it.
+pub func:decode_message = BusMessage(fixed uint8[]:b, int64:most_fds) never fails {
+    int64:all = raw message_bytes(b, SPEC_MOST_MSG);
+    if ((all < 16i64) || (all != b.len)) { pass (raw bad(WireFault.BadHead)); }
+    bool:big = (b[0i64] == 66u8);
+    BusMessage:m = NO_MESSAGE;
+    m.big = big;
+    m.type = b[1i64] => int64;
+    m.flags = b[2i64] => int64;
+    m.serial = (raw number_at(b, 8i64, 4i64, big)) =>! uint32;
+    m.bytes = all;
+    int64:stop = 16i64 + ((raw number_at(b, 12i64, 4i64, big)) =>! int64);
+    m.body_at = raw dbus_align_up(stop, 8i64);
+    if ((m.body_at > all) || (stop > all)) { pass (raw bad(WireFault.BadHead)); }
+    m.body_bytes = all - m.body_at;
+    if (!(raw is_blank(b, stop, m.body_at))) { pass (raw bad(WireFault.BadPadding)); }
+
+    // Fields: a number, and a variant
+    int64:seen = 0i64;
+    int64:at = 16i64;
+    while (at < stop) decreases (stop - at) {
+        int64:from = raw dbus_align_up(at, 8i64);
+        if (stop - from < 5i64) { pass (raw bad(WireFault.BadHead)); }
+        if (!(raw is_blank(b, at, from))) { pass (raw bad(WireFault.BadPadding)); }
+        int64:code = b[from] => int64;
+        int64:n = b[from + 1i64] => int64;
+        if ((code == 0i64) || (n < 1i64) || (n > stop - from - 3i64)) { pass (raw bad(WireFault.BadHead)); }
+        Span:type = Span{ at: from + 2i64, len: n };
+        fixed uint8[]:letters = b[(from + 2i64)...(from + 3i64 + n)];
+        if ((letters[n] != 0u8) || (!(raw is_one_type(letters[0i64...n])))) { pass (raw bad(WireFault.BadSignature)); }
+        int64:value = from + 3i64 + n;
+        Walk:w = raw walk_values(b, type, value, stop, big, 0i64);
+        if (w.fault != WireFault.None) { pass (raw bad(w.fault)); }
+        if (w.at <= at) { pass (raw bad(WireFault.BadHead)); }
+        uint8:wanted = raw field_type(code);
+        if (wanted != 0u8) {
+            int64:bit = 1i64 << code;
+            if ((n != 1i64) || (b[from + 2i64] != wanted) || ((seen & bit) != 0i64)) { pass (raw bad(WireFault.BadHead)); }
+            seen = seen | bit;
+            // Of a number and of a text the place is behind the gap before it
+            int64:v = raw dbus_align_up(value, is (wanted == 103u8) : 1i64 : 4i64);
+            uint32:number = (is (wanted == 103u8) : 0u64 : (raw number_at(b, v, 4i64, big))) =>! uint32;
+            Span:text = is (wanted == 103u8) : Span{ at: v + 1i64, len: b[value] => int64 } : Span{ at: v + 4i64, len: is (wanted == 117u8) : 0i64 : number => int64 };
+            if ((text.at > all) || (text.len > all - text.at)) { pass (raw bad(WireFault.BadHead)); }
+            fixed uint8[]:t = b[text.at...(text.at + text.len)];
+            bool:good = true;
+            bool:own = false;           // a name that a library keeps for what it says to itself
+            pick (code) {
+                (1i64) { m.path = text; own = raw is_text(t, "/org/freedesktop/DBus/Local"); },
+                (2i64) { m.interface = text; good = raw validate_interface_name(t); own = raw is_text(t, "org.freedesktop.DBus.Local"); },
+                (3i64) { m.member = text; good = raw validate_member_name(t); },
+                (4i64) { m.error_name = text; good = raw validate_interface_name(t); },
+                (5i64) { m.reply_serial = number; if (number == 0u32) { pass (raw bad(WireFault.BadHead)); } },
+                (6i64) { m.destination = text; good = raw validate_bus_name(t); },
+                (7i64) { m.sender = text; good = raw validate_bus_name(t); },
+                (8i64) { m.signature = text; },
+                (*) { m.fds = number => int64; }
+            }
+            if ((!good) || own) { pass (raw bad(WireFault.BadName)); }
+        }
+        at = w.at;
+    }
+    // What each kind of message has to have: bits of the fields' numbers. One that nobody knows only has to be well formed
+    int64:needs = 0i64;
+    pick (m.type) { (1i64) { needs = 10i64; }, (2i64) { needs = 32i64; }, (3i64) { needs = 48i64; }, (4i64) { needs = 14i64; }, (*) { } }
+    if (((seen & needs) != needs) || (m.fds > most_fds)) { pass (raw bad(is (m.fds > most_fds) : WireFault.BadFd : WireFault.BadHead)); }
+    Walk:body = raw walk_values(b, m.signature, m.body_at, all, big, m.fds);
+    if (body.fault != WireFault.None) { pass (raw bad(body.fault)); }
+    if (body.at != all) { pass (raw bad(WireFault.Rest)); }
+    m.fault = WireFault.None;
+    pass m;
+};
+
+pub func:wire_fault_text = string(WireFault:f) never fails {
+    pick (f) {
+        (WireFault.None) { pass "nothing is wrong"; }, (WireFault.BadHead) { pass "the head of the message"; }, (WireFault.BadName) { pass "a name that isn't one"; }, (WireFault.BadPadding) { pass "a gap that isn't blank"; },
+        (WireFault.BadBool) { pass "a truth value beyond 1"; }, (WireFault.BadText) { pass "a text that isn't UTF-8"; }, (WireFault.BadPath) { pass "an object path that isn't one"; },
+        (WireFault.BadSignature) { pass "a signature that isn't one"; }, (WireFault.BadArray) { pass "an array whose length and elements don't fit"; }, (WireFault.BadFd) { pass "a descriptor that didn't come along"; },
+        (WireFault.TooDeep) { pass "values too deep in each other"; }, (WireFault.TooLong) { pass "too long"; }, (WireFault.Short) { pass "it ends in the middle of a value"; },
+        (WireFault.Rest) { pass "more bytes than its signature says"; }
+    }
+};

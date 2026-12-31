@@ -1,0 +1,60 @@
+mod:talk;
+
+// A test program that is spoken to: tests/player.py writes one case of batch.npk after the other to its standard input, and waits for the answer to each.
+use "./batch.npk".*;
+use "./words.npk".{get64};
+
+pub struct:Spoken = { bool:there; int64[6]:n; buffer:bytes; };
+
+func:read_all = bool(uint8[]:into) never fails {
+    int64:n = 0i64;
+    while (n < into.len) unbounded {
+        Result<int64>:r = sys(0i64, 0i64, into[n...into.len].ptr, into.len - n);
+        int64:got = r ?| 0i64;
+        if (got <= 0i64) { pass false; }
+        n = n + got;
+    }
+    pass true;
+};
+// The next thing that is said; not `there` when that was all.
+pub func:next_spoken = Spoken() never fails {
+    buffer:head = buffer_new(CASE_HEAD);
+    if (!(raw read_all(head[0i64...CASE_HEAD]))) { pass Spoken{ there: false, n: [], bytes: buffer_new(0i64) }; }
+    fixed uint8[]:h = head[0i64...CASE_HEAD];
+    int64:size = raw get64(h, 0i64);
+    buffer:b = buffer_new(is (size > 0i64) : size : 0i64);
+    if (size > 0i64) { if (!(raw read_all(b[0i64...size]))) { pass Spoken{ there: false, n: [], bytes: buffer_new(0i64) }; } }
+    pass Spoken{ there: true, n: [raw get64(h, 8i64), raw get64(h, 16i64), raw get64(h, 24i64), raw get64(h, 32i64), raw get64(h, 40i64), raw get64(h, 48i64)], bytes: move(b) };
+};
+
+// The texts in some bytes, each with a 0 behind it.
+pub struct:Texts = { int64:at; };
+pub func:next_bytes = fixed uint8[](fixed uint8[]:b, Texts->:t) never fails {
+    int64:from = t.at;
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) { if (i < 0i64) { pass b[0i64...0i64]; } if (b[i] == 0u8) { break; } i = i + 1i64; }
+    if ((from < 0i64) || (from > i) || (i > b.len)) { pass b[0i64...0i64]; }
+    t.at = is (i < b.len) : i + 1i64 : i;
+    pass b[from...i];
+};
+pub func:next_text = string(fixed uint8[]:b, Texts->:t) never fails { fixed uint8[]:v = raw next_bytes(b, t); pass string_concat(string_from_bytes(v.ptr, v.len), ""); };
+pub func:rest_of = fixed uint8[](fixed uint8[]:b, Texts->:t) never fails { if ((t.at < 0i64) || (t.at > b.len)) { pass b[0i64...0i64]; } pass b[t.at...b.len]; };
+
+// How many files this program has open, up to number 1023.
+pub func:open_files = int64() never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < 1024i64) decreases (1024i64 - i) { Result<int64>:r = sys(72i64, i, 1i64, 0i64); if (!r.is_error) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+// A file in memory with these bytes, to be sent somewhere.
+pub func:memory_file = int64(fixed uint8[]:b) never fails {
+    Result<int64>:f = sys(319i64, string_bytes("sent\0").ptr =>! uint8->, 1i64);
+    int64:file = f ?| -1i64;
+    if ((file >= 0i64) && (b.len > 0i64)) { discard(raw write_full(file, b)); }
+    pass file;
+};
+// The first bytes of a file, wherever somebody else has read in it.
+pub func:file_start = int64(int32:file, uint8[]:into) never fails { Result<int64>:r = sys(17i64, file => int64, into.ptr, into.len, 0i64); pass (r ?| -1i64); };
+pub func:closes_on_exec = bool(int32:file) never fails { Result<int64>:r = sys(72i64, file => int64, 1i64, 0i64); pass (((r ?| 0i64) & 1i64) != 0i64); };
+pub func:shut = NIL(int64:file) never fails { Result<int64>:r = sys(3i64, file); if (r.is_error) { } pass NIL; };

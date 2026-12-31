@@ -1,0 +1,174 @@
+mod:wp05_wire;
+
+// The wire format, for tests/wp05_wire.py: what is first in a case says what is done with its bytes.
+use "../src/contracts/types_errors.npk".*;
+use "../src/transport/address_sasl.npk".*;
+use "../src/wire/demarshaler.npk".*;
+use "../src/wire/introspect_xml_gen.npk".*;
+use "../src/wire/marshaler.npk".*;
+use "../src/wire/signature_align.npk".*;
+use "../src/wire/values.npk".*;
+use "./batch.npk".*;
+use "./body.npk".*;
+use "./veil.npk".*;
+use "./words.npk".{Out, out_make, put64, get64, put_bytes};
+
+func:yes = int64(bool:b) pure never fails { pass (is (b) : 1i64 : 0i64); };
+func:put_span = NIL(Out->:o, fixed uint8[]:b, Span:s) never fails {
+    fixed uint8[]:t = raw span_of(b, s);
+    drop put64(o, t.len);
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { drop put_bytes(o, t[i] => int64, 1i64); i = i + 1i64; }
+    pass NIL;
+};
+
+func:run_case = NIL(int64:what, int64[6]:n, fixed uint8[]:b, Out->:o, FrameEncoder->:body, FrameEncoder->:whole) never fails {
+    o.n = 0i64;
+    if (what == 1i64) {                             // names and signatures
+        drop answer((raw yes(raw validate_signature(b))) | ((raw yes(raw is_one_type(b))) << 1i64) | ((raw yes(raw validate_object_path(b))) << 2i64) | ((raw yes(raw validate_interface_name(b))) << 3i64)
+                    | ((raw yes(raw validate_member_name(b))) << 4i64) | ((raw yes(raw is_unique_name(b))) << 5i64) | ((raw yes(raw validate_bus_name(b))) << 6i64) | ((raw yes(raw validate_utf8(b))) << 7i64),
+                    0i64, 0i64, 0i64, b[0i64...0i64]);
+        pass NIL;
+    }
+    if (what == 2i64) {                             // write a body, and a message with it
+        drop reset_frame(body);
+        drop write_body(body, b);
+        MessageHead:h = MessageHead{ type: n[0i64], flags: n[1i64], serial: n[2i64] =>! uint32, reply_serial: n[3i64] =>! uint32, path: is ((n[4i64] & 1i64) != 0i64) : "/a/b_1" : "",
+                                     interface: is ((n[4i64] & 2i64) != 0i64) : "org.x.Y" : "", member: is ((n[4i64] & 4i64) != 0i64) : "Do" : "", error_name: is ((n[4i64] & 8i64) != 0i64) : "org.x.No" : "",
+                                     destination: is ((n[4i64] & 16i64) != 0i64) : ":1.7" : "" };
+        bool:good = raw encode_message(whole, @h, body);
+        drop answer(raw yes(good), body.fault =>! int64, is (good) : whole.fds.count : 0i64, 0i64, whole.bytes[0i64...(is (good) : whole.bytes.count : 0i64)]);
+        pass NIL;
+    }
+    if (what == 3i64) {                             // read a message
+        BusMessage:m = raw decode_message(b, n[0i64]);
+        if (m.fault == WireFault.None) {
+            Span[7]:s = [m.path, m.interface, m.member, m.error_name, m.destination, m.sender, m.signature];
+            int64:i = 0i64;
+            while (i < 7i64) decreases (7i64 - i) { drop put_span(o, b, s[i]); i = i + 1i64; }
+            drop put64(o, m.type); drop put64(o, m.flags); drop put64(o, m.serial => int64); drop put64(o, m.reply_serial => int64); drop put64(o, m.fds); drop put64(o, m.body_at);
+        }
+        drop answer(m.fault =>! int64, raw message_bytes(b, SPEC_MOST_MSG), 0i64, 0i64, o.bytes[0i64...o.n]);
+        pass NIL;
+    }
+    if (what == 4i64) {                             // look something up in a body of a{sv}
+        BusMessage:m = raw decode_message(b, 0i64);
+        Found:f = raw find_in_dict(b, raw read_body(m), "wanted");
+        ValueReader:v = f.value;
+        drop put_span(o, b, f.type);
+        drop put_span(o, b, raw dict_text(b, raw read_body(m), "text"));
+        drop answer(raw yes(f.there), is (f.there) : (raw get_uint32(b, @v)) => int64 : 0i64, raw yes(raw dict_bool(b, raw read_body(m), "yes", false)), raw yes(raw dict_bool(b, raw read_body(m), "missing", true)),
+                    o.bytes[0i64...o.n]);
+        pass NIL;
+    }
+    List<uint8>:x = raw list_init::<uint8>(1024i64);
+    string:t = string_from_bytes(b.ptr, b.len);
+    drop begin_xml(@x);
+    drop xml_interface(@x, "org.x.Y", t);
+    drop xml_interface(@x, "org.freedesktop.DBus.Properties", raw properties_members());
+    drop xml_child(@x, string_bytes("child"));
+    drop end_xml(@x);
+    MemberAt:m = raw find_member(t, 109u8, string_bytes("Second"));
+    drop answer(raw yes(m.there), raw yes(raw list_has_signature(t, m.accepts, string_bytes("ia{sv}"))), raw yes(raw list_has_signature(t, m.returns, string_bytes("(so)"))), raw yes((raw find_member(t, 109u8, string_bytes("Sec"))).there),
+                x[0i64...x.count]);
+    pass NIL;
+};
+
+// --- For NIKOS, and without arguments: any bytes at all
+
+pub func:prove_names = int32() never fails {
+    uint8[40]:b = [];
+    int64:i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) { b[i] = 97u8; i = i + 1i64; }
+    drop veil_bytes(b[0i64...40i64]);
+    fixed uint8[]:t = b[0i64...(raw veil_int(9i64, 0i64, 40i64))];
+    int64:n = raw type_end(t, 0i64);
+    if ((n > t.len) || (n < -1i64)) { pass 1i32; }
+    if ((raw validate_signature(t)) && (raw validate_object_path(t)) && (t.len > 0i64)) { pass 2i32; }
+    if ((raw validate_utf8(t)) && (raw validate_bus_name(t)) && (t.len > 255i64)) { pass 3i32; }
+    pass 0i32;
+};
+pub func:prove_values = int32() never fails {
+    uint8[96]:b = [];
+    drop veil_bytes(b[0i64...96i64]);
+    Walk:w = raw walk_values(b[0i64...96i64], Span{ at: raw veil_int(0i64, 0i64, 96i64), len: raw veil_int(3i64, 0i64, 96i64) }, raw veil_int(8i64, 0i64, 96i64), raw veil_int(90i64, 0i64, 96i64), false, 3i64);
+    if ((w.fault == WireFault.None) && (w.at < 0i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:prove_message = int32() never fails {
+    uint8[96]:b = [];
+    drop veil_bytes(b[0i64...96i64]);
+    BusMessage:m = raw decode_message(b[0i64...96i64], 3i64);
+    if ((m.fault == WireFault.None) && (m.body_at < 16i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+// What a bus says before it lets anybody in, whatever it was asked, and one place of a list of addresses.
+pub func:prove_lines = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    fixed uint8[]:t = b[0i64...(raw veil_int(9i64, 0i64, 64i64))];
+    int64:k = raw veil_int(0i64, 0i64, 3i64);
+    SaslHandshakeState:s = SaslHandshakeState{ phase: is (k == 0i64) : SaslPhase.Named : (is (k == 1i64) : SaslPhase.Asked : (is (k == 2i64) : SaslPhase.Looked : SaslPhase.Descriptors)), takes_fds: false, heard: 0i64,
+                                               guid: [], wanted: [], has_wanted: (raw veil_int(1i64, 0i64, 1i64)) == 1i64 };
+    SaslLine:l = raw line_at(t, raw veil_int(0i64, 0i64, 64i64));
+    if (l.whole && ((l.stop > t.len) || (l.next > t.len))) { pass 1i32; }
+    string:answer = raw hear_line(@s, t);
+    if (string_byte_length(answer) > 40i64) { pass 2i32; }
+    pass 0i32;
+};
+pub func:prove_addresses = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    uint8[8]:r = [];
+    drop veil_bytes(r[0i64...8i64]);
+    OneAddress:o = raw parse_one_address(b[0i64...(raw veil_int(9i64, 0i64, 64i64))], r[0i64...(raw veil_int(5i64, 0i64, 8i64))]);
+    if (o.good && (o.a.name_len > 107i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) {
+        if ((raw prove_lines()) != 0i32) { exit 5i32; }
+        if ((raw prove_addresses()) != 0i32) { exit 6i32; }
+        if ((raw prove_names()) != 0i32) { exit 7i32; }
+        if ((raw prove_values()) != 0i32) { exit 8i32; }
+        exit (raw prove_message());
+    }
+    int64:what = raw number(raw arg(argv, 1i64));
+    FileBytes:read = raw load_file(raw arg(argv, 2i64));
+    fixed uint8[]:file = read.bytes[0i64...read.bytes.len];
+    Out:o = raw out_make();
+    FrameEncoder:body = raw frame_encoder();
+    FrameEncoder:whole = raw frame_encoder();
+    int64:at = 0i64;
+    while (at < file.len) unbounded {
+        Case:c = raw case_at(file, at);
+        drop run_case(what, c.n, file[c.from...c.to], @o, @body, @whole);
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddress)       { exit 90i32; },
+        (EBusAddressTooLong) { exit 90i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

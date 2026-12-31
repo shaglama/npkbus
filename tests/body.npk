@@ -1,0 +1,28 @@
+mod:body;
+
+use "../src/contracts/types_errors.npk".*;
+use "../src/wire/marshaler.npk".*;
+use "./words.npk".{get64};
+
+// A body in a small language of its own: a letter for each value, with its bytes, and brackets. What the encoder makes of it.
+pub func:write_body = NIL(FrameEncoder->:e, fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) unbounded {
+        uint8:c = b[i];
+        int64:n = is (i + 9i64 <= b.len) : (raw get64(b, i + 1i64)) : 0i64;
+        i = i + 9i64;
+        fixed uint8[]:t = raw span_of(b, Span{ at: i, len: n });
+        bool:text = false;
+        pick (c) {
+            (121u8) { drop put_byte(e, (n & 255i64) =>! uint8); }, (98u8) { drop put_bool(e, n != 0i64); }, (110u8) { drop put_int16(e, ((n & 65535i64) =>! uint16) =>! int16); },
+            (113u8) { drop put_uint16(e, (n & 65535i64) =>! uint16); }, (105u8) { drop put_int32(e, (n =>! uint32) =>! int32); }, (117u8) { drop put_uint32(e, n =>! uint32); },
+            (120u8) { drop put_int64(e, n); }, (116u8) { drop put_uint64(e, n =>! uint64); }, (100u8) { drop put_double(e, n =>! uint64); }, (104u8) { drop put_fd(e, n =>! int32); },
+            (115u8) { drop put_string(e, t); text = true; }, (111u8) { drop put_path(e, t); text = true; }, (103u8) { drop put_signature(e, t); text = true; },
+            (97u8) { drop open_array(e, t); text = true; }, (118u8) { drop open_variant(e, t); text = true; },
+            (40u8) { drop open_struct(e); }, (41u8) { drop close_struct(e); }, (123u8) { drop open_pair(e); }, (125u8) { drop close_pair(e); },
+            (93u8) { drop close_array(e); }, (86u8) { drop close_variant(e); }, (*) { }
+        }
+        if (text) { i = i + n; }
+    }
+    pass NIL;
+};
