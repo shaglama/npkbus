@@ -53,12 +53,16 @@ func:say_bus = NIL(DesktopBusHub->:h, DesktopNews:news, int64:which) never fails
 func:open_session = NIL(DesktopBusHub->:h) { h.session = relay conn_open_any(raw find_bus_address(BusKind.Session), h.limits, h.now); pass NIL; };
 func:open_system = NIL(DesktopBusHub->:h) { h.system = relay conn_open_any(raw find_bus_address(BusKind.System), h.limits, h.now); pass NIL; };
 
-// Without a bus there is a hub nevertheless: NoBusAvailable says so, and whatever needs the bus fails. Nothing here waits for anybody; BusReady comes when the bus has let us in.
-pub func:hub_open = DesktopBusHub(DesktopAppDesc->:app, BusLimits:limits, int64:now_ns) never fails {
-    DesktopBusHub:h = DesktopBusHub{
+// A hub that hasn't looked for any bus yet: hub_reopen opens the one that is wanted. It is for programs that need logind and nothing of a desktop, and for those that may need a hub only later.
+pub func:hub_closed = DesktopBusHub(DesktopAppDesc->:app, BusLimits:limits, int64:now_ns) never fails {
+    pass DesktopBusHub{
         limits: limits, with_input_methods: app.with_input_methods, session: raw conn_none(), session_open: false, system: raw conn_none(), system_open: false,
         a11y: raw atspi_new(app.name, app.toolkit, app.toolkit_version, limits), portal: raw portal_client(), notes: raw notifier(app.name, app.desktop_entry), holds: raw inhibitor(app.name),
         player: raw mpris_player("", 0i64, "", "", "", ""), has_player: false, login: raw logind_session(), ime: raw ime_client(app.name), queue: raw desktop_queue(), work: raw frame_encoder(), now: now_ns };
+};
+// Without a bus there is a hub nevertheless: NoBusAvailable says so, and whatever needs the bus fails. Nothing here waits for anybody; BusReady comes when the bus has let us in.
+pub func:hub_open = DesktopBusHub(DesktopAppDesc->:app, BusLimits:limits, int64:now_ns) never fails {
+    DesktopBusHub:h = raw hub_closed(app, limits, now_ns);
     Result<NIL>:r = hub_reopen(@h, 0i64, now_ns);
     if (r.is_error) { drop say_bus(@h, DesktopNews.NoBusAvailable, 0i64); }
     if (app.with_system_bus) { Result<NIL>:s = hub_reopen(@h, 1i64, now_ns); if (s.is_error) { drop say_bus(@h, DesktopNews.NoBusAvailable, 1i64); } }

@@ -40,7 +40,7 @@ class Desktop(Stage):
         self.hold: set[str] = set()
         self.devices: list[int] = []
         self.number = 100
-        super().__init__(level, program, {n: WHO[n] for n in there if n in WHO}, system=LOGIN in there, **more)
+        super().__init__(level, program, {n: WHO[n] for n in there if n in WHO}, **{"system": LOGIN in there} | more)
         if self.system:
             self.system.names[LOGIN] = ":1.1"
 
@@ -720,6 +720,14 @@ def without(level: str) -> None:
     assert names(s.settle()) == ["BusDisconnected"]
     s.desk.say(71, 0)
     assert names(s.settle()) == ["BusReady"]
+    s.end()
+    # A hub that hasn't opened any bus: it is silent, and then it opens only the one that is asked for
+    s = Desktop(level, LOGIN, system=2)
+    assert s.all == [] and s.desk.state()["files"] == s.files and set(s.desk.can().values()) == {"No"} and s.desk.state()["deadline"] == NEVER and s.desk.tick(100 * SECOND) == []
+    refused("Disconnected", s.desk.say, 50)
+    s.desk.say(71, 1)
+    s.desk.say(50)
+    assert names(s.settle()) == ["BusReady", "SessionReady"] and not getattr(s.session, "there", False) and s.desk.can()["logind"] == "Yes" and s.desk.can()["session"] == "No"
     s.end()
 
 

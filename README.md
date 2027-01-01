@@ -84,7 +84,7 @@ Everything goes through the hub. What is asked for has a number, and `hub_poll_e
 
 | | |
 | :--- | :--- |
-| The loop | `hub_open`, `hub_descriptor`, `hub_dispatch_ready`, `hub_next_deadline_ns`, `hub_on_tick`, `hub_poll_events`, `hub_reopen`, `hub_close` |
+| The loop | `hub_open`, `hub_closed`, `hub_descriptor`, `hub_dispatch_ready`, `hub_next_deadline_ns`, `hub_on_tick`, `hub_poll_events`, `hub_reopen`, `hub_close` |
 | Screen readers | `hub_wants_tree`, `hub_publish_tree` with an `AtspiTreeUpdate` of `AtspiNodeDesc`, `hub_force_a11y`. What somebody wants done comes as `A11yActionInvoked` |
 | The desktop's look | `hub_appearance`, `hub_read_setting` |
 | Dialogs and links | `hub_file_dialog` with a `FileDialogDesc`, `hub_close_dialog`, `hub_open_uri`, `hub_open_file` |

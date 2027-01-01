@@ -337,8 +337,8 @@ func:play = bool(DesktopBusHub->:h, Out->:o) never fails {
     pass false;
 };
 
-func:with_hub = bool(DesktopAppDesc->:app, BusLimits:limits, int64:now, Out->:o) never fails {
-    DesktopBusHub:h = raw hub_open(app, limits, now);
+func:with_hub = bool(DesktopAppDesc->:app, BusLimits:limits, int64:now, bool:closed, Out->:o) never fails {
+    DesktopBusHub:h = is (closed) : raw hub_closed(app, limits, now) : raw hub_open(app, limits, now);
     drop put_events(@h, o, false);
     drop tell(0i64, 0i64, o);
     pass (raw play(@h, o));
@@ -362,9 +362,10 @@ func:main = int32(cstring[]:argv) {
         string:version = raw text_in(b, @i);
         DesktopAppDesc:app = raw desktop_app(name, toolkit, version);
         app.desktop_entry = move(entry);
-        app.with_system_bus = ((raw number_in(b, @i)) != 0i64);
+        int64:system = raw number_in(b, @i);            // 0 without it, 1 with it, 2 for a hub that opens no bus at all
+        app.with_system_bus = system == 1i64;
         app.with_input_methods = ((raw number_in(b, @i)) != 0i64);
-        if (!(raw with_hub(@app, limits, s.n[1i64], @o))) { exit 0i32; }
+        if (!(raw with_hub(@app, limits, s.n[1i64], system == 2i64, @o))) { exit 0i32; }
     }
     exit 0i32;
 };

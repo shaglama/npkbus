@@ -109,7 +109,7 @@ class Desk(Player):
         for name, value in limits.items():
             self.say(0, {"queue_bytes": 3, "handshake_ns": 9, "text_bytes": 11}[name], value)
 
-    def start(self, name: str = "Tested", entry: str = "org.x.Tested", system: bool = False, ime: bool = False) -> list[News]:
+    def start(self, name: str = "Tested", entry: str = "org.x.Tested", system: int = False, ime: bool = False) -> list[News]:
         return self.news(self.say(1, self.now, data=pack(name, entry, "npkgui", "0.9", system, ime))[1])
 
     def news(self, data: bytes) -> list[News]:
@@ -162,7 +162,7 @@ class Desk(Player):
 class Stage:
     """A session bus and maybe a system bus, played by Python, with a hub on them. Who else is there has a method for each interface: `serve_...`"""
 
-    def __init__(self, level: str, program: suite.Program, names: dict[str, str] | None = None, system: bool = False, ime: bool = False, env: dict | None = None, limits: dict | None = None):
+    def __init__(self, level: str, program: suite.Program, names: dict[str, str] | None = None, system: int = False, ime: bool = False, env: dict | None = None, limits: dict | None = None):
         self.session = Bus()
         self.session.names = dict(names or {})
         self.system = Bus() if system else None
