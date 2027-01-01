@@ -195,16 +195,19 @@ pub enum:AtspiWindowNews = { Created; Closed; Activated; Deactivated; Minimized;
 #[derive(Copy)]
 pub struct:AtspiWindowChange = { int64:window; AtspiWindowNews:news; };
 pub struct:AtspiAnnouncement = { int64:node; string:text; bool:urgent; };           // something to be said now; `urgent` cuts off what is being said
+#[derive(Copy)]
+pub struct:AtspiMove = { int64:id; AtspiRect:bounds; };                              // nothing of it is different but where it is: after scrolling there are many of these
 pub struct:AtspiTreeUpdate = {
     bool:whole;                                 // these are all, and whatever isn't among them is gone
     List<AtspiNodeDesc>:nodes;
+    List<AtspiMove>:moved;                      // after the nodes, and without effect for those that aren't there
     List<int64>:removed;                        // with everything below them
     int64:focus;                                // where the keyboard is: 0 for nowhere
     List<AtspiWindowChange>:windows;
     List<AtspiAnnouncement>:announcements;
 };
 pub func:tree_update = AtspiTreeUpdate(bool:whole, int64:focus) never fails {
-    pass AtspiTreeUpdate{ whole: whole, nodes: raw list_init::<AtspiNodeDesc>(8i64), removed: raw list_init::<int64>(0i64), focus: focus, windows: raw list_init::<AtspiWindowChange>(0i64),
+    pass AtspiTreeUpdate{ whole: whole, nodes: raw list_init::<AtspiNodeDesc>(8i64), moved: raw list_init::<AtspiMove>(0i64), removed: raw list_init::<int64>(0i64), focus: focus, windows: raw list_init::<AtspiWindowChange>(0i64),
                           announcements: raw list_init::<AtspiAnnouncement>(0i64) };
 };
 

@@ -414,6 +414,10 @@ def events(level: str) -> None:
     s.desk.publish([replace(left[2], bounds=(7, 7, 7, 7))])
     s.settle()
     assert [x[1] for x in s.said()] == ["BoundsChanged"]
+    # The short way, when nothing else is different. One that is where it was, and one that isn't there, are nothing to speak of
+    s.desk.publish(moved=[(2, 8, 9, 10, 11), (1, *left[1].bounds), (999, 1, 2, 3, 4)])
+    s.settle()
+    assert [(x[0], x[1], x[-1]) for x in s.said()] == [("2", "BoundsChanged", (8, 9, 10, 11))] and s.ask(2, "Component", "GetExtents", "u", 1) == [(8, 9, 10, 11)]
     s.end()
 
 
@@ -559,7 +563,10 @@ def slow(level: str) -> None:
     assert s.get(2, "Text", "CharacterCount") == len(cut) and s.get(2, "Text", "CaretOffset") == len(cut) and s.ask(2, "Text", "GetText", "ii", 0, -1) == [cut]
     # What is only true for a moment waits until there is room, and comes once
     for i in range(3000):
-        s.desk.publish([replace(n[2], bounds=(i, 0, 1, 1))])
+        if i % 2:
+            s.desk.publish([replace(n[2], bounds=(i, 0, 1, 1))])
+        else:
+            s.desk.publish(moved=[(3, i, 0, 1, 1)])
     s.settle()
     got = [x for x in s.said() if x[1] == "BoundsChanged"]
     assert 100 < len(got) < 600 and got[-1][-1] == (2999, 0, 1, 1), (len(got), got[-1])

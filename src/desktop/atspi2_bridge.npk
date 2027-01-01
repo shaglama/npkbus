@@ -838,6 +838,12 @@ pub func:atspi_publish_tree_update = NIL(Atspi2Bridge->:b, move AtspiTreeUpdate:
     }
     i = 0i64;
     while (i < changes.count) decreases (changes.count - i) { if (((changes[i].bits & FRESH) == 0i64) && b.nodes[changes[i].slot].used) { drop say_properties(b, @changes[i]); } i = i + 1i64; }
+    i = 0i64;
+    while (i < u.moved.count) decreases (u.moved.count - i) {
+        int64:s = raw find(b, u.moved[i].id);
+        if (s >= 0i64) { if (!(raw same_rect(b.nodes[s].d.bounds, u.moved[i].bounds))) { b.nodes[s].d.bounds = u.moved[i].bounds; drop say_bounds(b, s); } }
+        i = i + 1i64;
+    }
     // Of something whose children can be selected, once
     b.stamp = b.stamp + 1i64;
     i = 0i64;

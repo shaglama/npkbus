@@ -148,8 +148,8 @@ class Desk(Player):
     def stop(self) -> list[News]:
         return self.news(self.say(25)[1])
 
-    def publish(self, nodes: list[Node] = [], whole: bool = False, removed: list[int] = [], focus: int = 0, windows: list[tuple[int, int]] = [], say: list[tuple[int, str, bool]] = []) -> None:
-        self.say(6, self.now, data=pack(whole, focus) + struct.pack("<q", len(nodes)) + b"".join(n.packed() for n in nodes) + pack(removed, windows, say))
+    def publish(self, nodes: list[Node] = [], whole: bool = False, removed: list[int] = [], focus: int = 0, windows: list[tuple[int, int]] = [], say: list[tuple[int, str, bool]] = [], moved: list[tuple[int, int, int, int, int]] = []) -> None:
+        self.say(6, self.now, data=pack(whole, focus) + struct.pack("<q", len(nodes)) + b"".join(n.packed() for n in nodes) + pack(removed, windows, say, moved))
 
     def state(self) -> dict:
         s = dict(zip(("phase", "descriptor", "wants", "deadline", "session", "session_wants", "system", "system_wants", "files"), struct.unpack("<9q", self.say(7)[1])))

@@ -127,6 +127,15 @@ func:update_in = AtspiTreeUpdate(fixed uint8[]:b) never fails {
     while (n > 0i64) decreases n { n = n - 1i64; int64:w = raw number_in(b, @i); drop list_push(@u.windows, AtspiWindowChange{ window: w, news: raw news_in(raw number_in(b, @i)) }); }
     n = raw number_in(b, @i);
     while (n > 0i64) decreases n { n = n - 1i64; int64:node = raw number_in(b, @i); string:t = raw text_in(b, @i); drop list_push(@u.announcements, AtspiAnnouncement{ node: node, text: move(t), urgent: (raw number_in(b, @i)) != 0i64 }); }
+    n = raw number_in(b, @i);
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int64:id = raw number_in(b, @i);
+        int64:x = raw number_in(b, @i);
+        int64:y = raw number_in(b, @i);
+        int64:w = raw number_in(b, @i);
+        drop list_push(@u.moved, AtspiMove{ id: id, bounds: AtspiRect{ x: x, y: y, w: w, h: raw number_in(b, @i) } });
+    }
     pass (move(u));
 };
 
