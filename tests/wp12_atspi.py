@@ -360,6 +360,17 @@ def events(level: str) -> None:
     assert typed("Grxen", 3) == [("3", "TextChanged", "delete", 2, 2, "üß"), ("3", "TextChanged", "insert", 2, 1, "x"), selected, caret(3)]
     assert typed("Grxxen", 3) == [("3", "TextChanged", "insert", 3, 1, "x"), caret(3)] and typed("Grxen", 3) == [("3", "TextChanged", "delete", 3, 1, "x"), caret(3)]
     assert typed("ä", 1)[:2] == [("3", "TextChanged", "delete", 0, 5, "Grxen"), ("3", "TextChanged", "insert", 0, 1, "ä")] and typed("ö", 1) == [("3", "TextChanged", "delete", 0, 1, "ä"), ("3", "TextChanged", "insert", 0, 1, "ö"), caret(1)]
+    # Lines that scroll: the first ones go, and the new ones come at the end
+    assert typed("one\ntwü\n$ ", 10)[0][1] == "TextChanged"
+    assert typed("twü\n$ ls\nä\n$ ", 12)[:2] == [("3", "TextChanged", "delete", 0, 4, "one\n"), ("3", "TextChanged", "insert", 6, 7, "ls\nä\n$ ")]
+    assert typed("$ ", 2)[0] == ("3", "TextChanged", "delete", 0, 11, "twü\n$ ls\nä\n")           # the same row stands at the end, and only what is above it is gone
+    assert typed("a\na\na\n", 6)[0][1] == "TextChanged" and typed("a\na\na\na\n", 8) == [("3", "TextChanged", "insert", 6, 2, "a\n"), caret(8)]
+    # A terminal says no more than 4 KiB at once, and how much it was
+    change(replace(t[3], role="terminal", text="$ ", caret=2, selected=(0, 0), lines=[]), focus=3)
+    flood = "".join(f"zeile {n} ö\n" for n in range(1000))
+    told = change(replace(t[3], text="$ " + flood, caret=2), focus=3)
+    assert told[0][:5] == ("3", "TextChanged", "insert", 2, len(flood)) and 4090 < len(told[0][5].encode()) <= 4096 and flood.startswith(told[0][5]), told
+    change(replace(t[3], role="entry", text="ö", caret=1), focus=3)
     # Children
     bits = lambda n: [sum(1 << STATES.index(x) for x in n.states) >> 32 * k & 0xFFFFFFFF for k in (0, 1)]
     item = lambda n, index: (CACHE, "AddAccessible", (ref(n.id), ref(0), ref(n.parent), index, len(n.children), n.faces(), n.name, ROLES.index(n.role), n.description, bits(n)))
@@ -482,6 +493,8 @@ def listening(level: str) -> int:
                     id = rng.choice(list(truth))
                     n = random_node(rng, id, truth[id].parent)
                     n.children = truth[id].children
+                    if "\n" in truth[id].text and rng.random() < 0.4:      # its text scrolls
+                        n.text = truth[id].text.split("\n", 1)[1] + n.text
                     truth[id] = n
                     touched.add(id)
                 case 5 if len(truth) > 2:   # another parent

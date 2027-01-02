@@ -503,6 +503,24 @@ struct:Change = {
 // Focused is where the keyboard is, and Active the window that it goes to: the update says so once, and not each node for itself.
 func:kept_states = uint64() never fails { pass ((raw state_bit(AtspiState.Focused)) | (raw state_bit(AtspiState.Active))); };
 
+// Lines that scroll: so many bytes at the beginning of `was` are gone, and what is left is the beginning of `new`. 0 when it's not like that. Only whole lines go, and only the first ones are tried
+func:scrolled_by = int64(fixed uint8[]:was, fixed uint8[]:new) never fails {
+    if (was.len > MOST_SCROLLED) { pass 0i64; }
+    int64:tries = 256i64;
+    int64:at = 0i64;
+    while ((at < was.len) && (tries > 0i64)) decreases (was.len - at) {
+        uint8:c = was[at];
+        at = at + 1i64;
+        if (c != 10u8) { continue; }
+        tries = tries - 1i64;
+        int64:n = was.len - at;
+        if ((n == 0i64) || (n > new.len)) { continue; }
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { if (was[at + i] != new[i]) { break; } i = i + 1i64; }
+        if (i == n) { pass at; }
+    }
+    pass 0i64;
+};
 func:compare_texts = NIL(Atspi2Bridge->:b, Change->:c, fixed uint8[]:new) never fails {
     int64:s = c.slot;
     fixed uint8[]:was = string_bytes(b.nodes[s].d.text.content);
@@ -516,6 +534,17 @@ func:compare_texts = NIL(Atspi2Bridge->:b, Change->:c, fixed uint8[]:new) never 
     while ((from > 0i64) && (raw inside(was, from) || raw inside(new, from))) decreases from { from = from - 1i64; }
     while ((tail > 0i64) && (raw inside(was, was.len - tail) || raw inside(new, new.len - tail))) decreases tail { tail = tail - 1i64; }
     c.bits = c.bits | NEW_TEXT;
+    if (from == 0i64) {
+        int64:up = raw scrolled_by(was, new);
+        if (was.len - up > tail) { if (up > 0i64) {
+            c.text_from = 0i64;
+            c.gone_characters = raw character_at(b, s, up);
+            c.gone = raw own_bytes(was[0i64...up]);
+            c.come_from = was.len - up;
+            c.come_to = new.len;
+            pass NIL;
+        } }
+    }
     c.text_from = raw character_at(b, s, from);
     c.gone_characters = (raw character_at(b, s, was.len - tail)) - c.text_from;
     c.gone = raw own_bytes(raw span_of(was, Span{ at: from, len: was.len - tail - from }));
@@ -523,6 +552,7 @@ func:compare_texts = NIL(Atspi2Bridge->:b, Change->:c, fixed uint8[]:new) never 
     c.come_to = new.len - tail;
     pass NIL;
 };
+fixed int64:MOST_SCROLLED = 65536i64;           // bytes of a text that is looked at like this
 func:inside = bool(fixed uint8[]:t, int64:at) never fails { if ((at <= 0i64) || (at >= t.len)) { pass false; } pass ((t[at] & 192u8) == 128u8); };
 func:same_list = bool(List<int64>->:x, List<int64>->:y) never fails {
     if ((<-x).count != (<-y).count) { pass false; }
@@ -741,15 +771,20 @@ func:say_properties = NIL(Atspi2Bridge->:b, Change->:c) never fails {
     if ((c.bits & NEW_BOUNDS) != 0i64) { drop say_bounds(b, s); }
     pass NIL;
 };
+fixed int64:MOST_OF_TERMINAL = 4096i64;         // bytes
 func:say_new_text = NIL(Atspi2Bridge->:b, Change->:c) never fails {
     int64:s = c.slot;
     int64:id = b.nodes[s].d.id;
     if ((c.bits & NEW_TEXT) != 0i64) {
-        if (c.gone_characters > 0i64) { drop say_text(b, id, Said.TextChanged, "delete", c.text_from, c.gone_characters, string_bytes(c.gone)); }
+        // What a program writes into a terminal has no end, and nobody listens to all of it
+        int64:most = is (b.nodes[s].d.role == AtspiRole.Terminal) : MOST_OF_TERMINAL : b.limits.max_text_bytes;
+        if (c.gone_characters > 0i64) { string:gone = raw shortened(c.gone, most); drop say_text(b, id, Said.TextChanged, "delete", c.text_from, c.gone_characters, string_bytes(gone)); }
         if (c.come_to > c.come_from) {
-            int64:n = (raw character_at(b, s, c.come_to)) - (raw character_at(b, s, c.come_from));
+            int64:at = raw character_at(b, s, c.come_from);
+            int64:n = (raw character_at(b, s, c.come_to)) - at;
             string:come = raw own_bytes(raw span_of(string_bytes(b.nodes[s].d.text.content), Span{ at: c.come_from, len: c.come_to - c.come_from }));
-            drop say_text(b, id, Said.TextChanged, "insert", c.text_from, n, string_bytes(come));
+            string:said = raw shortened(come, most);
+            drop say_text(b, id, Said.TextChanged, "insert", at, n, string_bytes(said));
         }
     }
     if ((c.bits & NEW_SELECTION) != 0i64) { drop say_text(b, id, Said.TextSelectionChanged, "", 0i64, 0i64, string_bytes("")); }
